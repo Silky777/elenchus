@@ -1,10 +1,16 @@
 import type { Db, Row } from "./db.ts";
-import { openQuestion, openSession } from "./tutor/state.ts";
+import { openQuestions, openSession } from "./tutor/state.ts";
 import { Refused } from "./tools.ts";
 
 /** Checks for what comes in with a request. */
 export const idOf = (v: unknown) => { const n = Number(v); if (!Number.isInteger(n) || n <= 0) throw new Refused("That address isn't right."); return n; };
 export const textOf = (v: unknown, max = 200_000) => { if (typeof v !== "string") throw new Refused("Text is missing."); if (v.length > max) throw new Refused("This text is too long."); return v; };
+/** Which chat of a topic is meant. 0 stands for the lessons. */
+export function chatBy(db: Db, topicId: number, v: unknown): number {
+  const n = Number(v) || 0;
+  if (n && !db.get("SELECT 1 FROM chats WHERE id=? AND topic_id=?", n, topicId)) throw new Refused("This chat doesn't exist any more.");
+  return n;
+}
 export const topicBy = (db: Db, v: unknown): Row => { const t = db.get("SELECT * FROM topics WHERE id=?", idOf(v)); if (!t) throw new Refused("This topic doesn't exist."); return t; };
 
 /**
@@ -13,8 +19,7 @@ export const topicBy = (db: Db, v: unknown): Row => { const t = db.get("SELECT *
  */
 export function covered(db: Db, topicId: number): "" | "question" | "assessment" {
   if (openSession(db, topicId)?.mode === "assessment") return "assessment";
-  const q = openQuestion(db, topicId);
-  return q?.state === "open" && !q.opened_book ? "question" : "";
+  return openQuestions(db, topicId).some((q) => !q.opened_book) ? "question" : "";
 }
 /** All topics that are covered now. Used by everything that looks across topics. */
 export const coveredTopics = (db: Db): Set<number> =>

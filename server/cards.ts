@@ -4,7 +4,7 @@ import type { Router } from "./http.ts";
 import { coveredTopics, idOf, topicBy } from "./params.ts";
 import { prefsOf } from "./prefs.ts";
 import { Refused } from "./tools.ts";
-import { choices, dayOf, plan, type Rating } from "../shared/cards.ts";
+import { choices, dayOf, plan, sameAnswer, SLIPS, type Rating } from "../shared/cards.ts";
 import { cardsIn } from "../shared/markup.ts";
 
 /**
@@ -15,7 +15,7 @@ import { cardsIn } from "../shared/markup.ts";
 const stateOf = (c: Row) => ({ stability: c.stability as number | null, difficulty: c.difficulty as number | null, lastAt: c.last_at as string | null });
 const cardView = (c: Row, at: Date, retention: number) => ({
   id: c.id as number, topicId: c.topic_id as number, topic: (c.topic ?? "") as string, noteId: c.note_id as number | null, note: (c.note ?? "") as string, front: c.front as string, back: c.back as string, origin: c.origin as string, state: c.state as string,
-  fresh: !c.reps, dueAt: c.due_at as string | null, reps: c.reps as number, lapses: c.lapses as number, choices: choices(stateOf(c), at, retention),
+  fresh: !c.reps, dueAt: c.due_at as string | null, reps: c.reps as number, lapses: c.lapses as number, slips: c.lapses >= SLIPS, choices: choices(stateOf(c), at, retention),
 });
 export type CardView = ReturnType<typeof cardView>;
 const LIST = "SELECT c.*, t.title topic, n.title note FROM cards c JOIN topics t ON t.id=c.topic_id LEFT JOIN notes n ON n.id=c.note_id";
@@ -112,6 +112,12 @@ export function cardRoutes(r: Router, app: App) {
     const next = rate(db, c.id, rating as Rating);
     app.emit({ type: "topics" });
     return next;
+  });
+  /** What the learner typed, compared with the back. They still judge it themselves; this only spares them the obvious. */
+  r.on("POST", "/api/cards/:id/check", async ({ params, body }) => {
+    const c = card(params[0]), answer = String(body.answer ?? "").trim().slice(0, 4000);
+    if (!answer) throw new Refused("Write something first.");
+    return { match: sameAnswer(answer, c.back) ? "right" : await app.jev.compare(c.front, c.back, answer) };
   });
   r.on("POST", "/api/cards/undo", () => { const id = unrate(db); app.emit({ type: "topics" }); return { id }; });
 }

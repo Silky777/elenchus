@@ -47,8 +47,10 @@ function open() {
 }
 
 if (await health()) { say(`Elenchus is already running at ${URL_}`); open(); process.exit(0); }
-if (!existsSync(join(ROOT, "node_modules", "vite"))) {
-  say("Installing libraries. This happens once.");
+// An update that was pulled or unpacked can need a library that isn't here yet.
+const { dependencies, devDependencies } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+if (Object.keys({ ...dependencies, ...devDependencies }).some((name) => !existsSync(join(ROOT, "node_modules", name)))) {
+  say("Installing libraries. This happens once, and after an update that needs new ones.");
   if (!node([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"])) stop("The libraries couldn't be installed. Is there an internet connection?");
 }
 const page = join(ROOT, "dist", "index.html");

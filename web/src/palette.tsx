@@ -3,9 +3,10 @@ import { get, patch, post } from "./api.ts";
 import { commandsFor } from "./additions.tsx";
 import { Icon, type IconName } from "./icons.tsx";
 import { WORDS } from "./markdown.tsx";
-import { attempt, closeTab, go, peek, set, topicOf, useStore } from "./store.ts";
+import { openChat } from "./chats.tsx";
+import { attempt, chatOf, chatPath, closeTab, go, goTopic, keyOf, narrow, peek, set, topicOf, useStore } from "./store.ts";
 import type { Hit } from "./types.ts";
-import { act, ago, Dialog, openSource, plural, showIn, showSkill, sourceIcon } from "./ui.tsx";
+import { act, ago, Dialog, goBeside, openSource, paneKey, plural, showIn, showSkill, sourceIcon } from "./ui.tsx";
 import { openEntry, type Entry } from "./vault.ts";
 
 interface Line { key: string; icon: IconName; title: string; text?: string; group: string; keys?: string; run: () => void }
@@ -23,13 +24,13 @@ export function fit(name: string, q: string): number {
   return q.length > 2 && i === q.length ? 20 - n.length / 100 : 0;
 }
 
-const TYPES: Record<Hit["type"], [string, IconName]> = { topic: ["Topics", "today"], skill: ["Skills", "map"], note: ["Notes", "notebook"], card: ["Cards", "cards"], source: ["In your sources", "reader"], message: ["Said in a lesson", "quote"] };
+const TYPES: Record<Hit["type"], [string, IconName]> = { topic: ["Topics", "today"], skill: ["Skills", "map"], note: ["Notes", "notebook"], card: ["Cards", "cards"], source: ["In your sources", "reader"], message: ["What was said", "quote"] };
 const ENTRY: Record<Entry["type"], IconName> = { note: "notebook", source: "reader", skill: "map", unit: "map", topic: "today" };
 
 /** One box for going anywhere, doing anything and finding anything that was ever written or said. */
 export function Palette() {
   const [q, setQ] = useState(""), [found, setFound] = useState<{ q: string; hits: Hit[]; covered: string[] }>({ q: "", hits: [], covered: [] }), [at, setAt] = useState(0), list = useRef<HTMLDivElement>(null);
-  const app = useStore((s) => s.app)!, index = useStore((s) => s.index), route = useStore((s) => s.route), additions = useStore((s) => s.additions?.list), here = useStore((s) => s.topics[topicOf(s.route) ?? 0]);
+  const app = useStore((s) => s.app)!, index = useStore((s) => s.index), route = useStore((s) => s.route), additions = useStore((s) => s.additions?.list), here = useStore((s) => s.topics[keyOf(topicOf(s.route) ?? 0, chatOf(s.route))]);
   const words = q.trim().toLowerCase(), current = topicOf(route);
   useEffect(() => { const before = document.activeElement as HTMLElement | null; return () => { if (document.activeElement === document.body) before?.focus(); }; }, []);
   useEffect(() => {
@@ -42,15 +43,18 @@ export function Palette() {
   const actions = useMemo((): Line[] => {
     const to = (icon: IconName, title: string, path: string, keys?: string): Line => ({ key: path, icon, title, group: "Go to", keys, run: () => go(path) });
     const does = (icon: IconName, title: string, run: () => void, keys?: string): Line => ({ key: title, icon, title, group: "Do", keys, run });
-    const free = here && !here.live.busy && !here.session && here.plan.state !== "asking" && (here.plan.ok || here.plan.state === "none"), home = current ?? app.topics.find((t) => t.state !== "archived")?.id;
+    const agreed = !!here && (here.plan.ok || here.plan.state === "none"), free = agreed && !here.busy && !here.mode, home = current ?? app.topics.find((t) => t.state !== "archived")?.id;
+    const start = (mode: "review" | "learn") => void act(here!.id, { type: "start", mode }).then((ok) => { if (ok) go(chatPath(here!.id)); });
     const light = getComputedStyle(document.documentElement).colorScheme === "light";
     return [
-      ...(here && free ? [...(here.due ? [does("undo", `Review ${here.title}`, () => void act(here.id, { type: "start", mode: "review" }))] : []), does("spark", `Continue learning ${here.title}`, () => void act(here.id, { type: "start", mode: "learn" }))] : []),
-      ...(here ? commandsFor(additions, here.id, here.question?.state === "open").filter(() => !here.live.busy && here.session?.mode !== "assessment").map((c) => does("bolt", c.name, () => void act(here.id, { type: "command", id: c.id }))) : []),
+      ...(here && free ? [...(here.due ? [does("undo", `Review ${here.title}`, () => start("review"))] : []), does("spark", `Continue learning ${here.title}`, () => start("learn"))] : []),
+      ...(agreed && here.skills > 0 && here.mode !== "assessment" ? [does("chat", `New chat in ${here.title}`, () => void openChat(here.id, { kind: "talk" }), "Alt+Enter"), does("teach", "Teach something to the tutor", () => setTimeout(() => set({ over: "teach" })))] : []),
+      ...(here ? commandsFor(additions, here.id, here.question?.state === "open").filter(() => !here.live.busy && here.mode !== "assessment" && !here.held).map((c) => does("bolt", c.name, () => void act(here.id, { type: "command", id: c.id }))) : []),
       ...(home ? [does("notebook", "New note", () => void attempt(async () => { const n = await post(`/api/topics/${home}/notes`, { title: "Untitled" }); go(`/notebook/${n.id}?new`); }))] : []),
-      ...(here ? ([["map", "Map", "map"], ["reader", "Reader", "reader"], ["library", "Library of this topic", "library"], ["notes", "Notes of this topic", "notebook"], ["tools", "Tools", "tool"]] as const).map(([tab, name, icon], i) => does(icon, `Show: ${name}`, () => { showIn(here.id, tab); go(`/topic/${here.id}`); }, `Alt+${i + 1}`)) : []),
-      ...(here?.plan.ok ? [does("map", "Show: Plan", () => go(`/topic/${here.id}/plan`))] : []),
-      to("today", "Today", "/today", "Alt+T"), to("plus", "Learn something new", "/new", "Alt+N"), to("cards", "Memory cards", "/cards", "Alt+C"), to("notebook", "Notebook", "/notebook", "Alt+B"), to("library", "Library", "/library"), to("chart", "Progress", "/progress"), to("workshop", "Workshop", "/workshop"), to("settings", "Settings", "/settings"),
+      ...(here ? ([["map", "Map", "map"], ["reader", "Reader", "reader"], ["library", "Library of this topic", "library"], ["notes", "Notes of this topic", "notebook"], ["tools", "Tools", "tool"]] as const).map(([tab, name, icon], i) => does(icon, `Show: ${name}`, () => { showIn(here.id, tab); goBeside(here.id); }, `Alt+${i + 1}`)) : []),
+      ...(here?.plan.ok ? [does("map", "Show: Plan", () => go(`/topic/${here.id}/plan`)), does("graph", "Show: What builds on what", () => go(`/topic/${here.id}/plan?graph`))] : []),
+      to("today", "Today", "/today", "Alt+T"), to("plus", "Learn something new", "/new", "Alt+N"), to("teach", "Learn a textbook, chapter by chapter", "/new?book"), to("cards", "Memory cards", "/cards", "Alt+C"), to("notebook", "Notebook", "/notebook", "Alt+B"), to("library", "Library", "/library"), to("chart", "Progress", "/progress"), to("workshop", "Workshop", "/workshop"), to("settings", "Settings", "/settings"), to("spark", "Settings: models the app may use", "/settings?models"),
+      does("today", "Show all topics", () => setTimeout(topicMenu), "Alt+O"), does("edit", "Tell the app about yourself", () => setTimeout(() => set({ over: "about" }))), does("cards", "Bring cards in from Anki, or take them there", () => go("/cards?list")),
       does("eye", light ? "Dark colours" : "Light colours", () => void attempt(() => patch("/api/prefs", { theme: light ? "dark" : "light" }))),
       does("keys", "Keyboard shortcuts", () => setTimeout(() => set({ over: "keys" })), "?"),
     ];
@@ -59,7 +63,7 @@ export function Palette() {
   const lines = useMemo((): Line[] => {
     if (!words) {
       const topics = app.topics.filter((t) => t.state !== "archived" && t.id !== current).slice(0, 5);
-      return [...topics.map((t): Line => ({ key: `t${t.id}`, icon: "today", title: t.title, text: t.waiting ? "A question is waiting" : t.due ? `${plural(t.due, "review")} due` : "", group: "Topics", run: () => go(`/topic/${t.id}`) })), ...actions];
+      return [...topics.map((t): Line => ({ key: `t${t.id}`, icon: "today", title: t.title, text: t.waiting ? "A question is waiting" : t.due ? `${plural(t.due, "review")} due` : "", group: "Topics", run: () => goTopic(t.id) })), ...actions];
     }
     const score = <T,>(list: T[], name: (x: T) => string, most: number) => list.map((x) => ({ x, n: fit(name(x), words) })).filter((s) => s.n > 0).sort((a, b) => b.n - a.n).slice(0, most).map((s) => s.x);
     const names = score((index ?? []).filter((e) => e.type !== "unit" || app.topics.some((t) => t.id === e.topicId)), (e) => e.title, 9), known = new Set(names.map((e) => `${e.type}${e.id}`));
@@ -97,21 +101,22 @@ export function Palette() {
   );
 }
 function openHit(h: Hit) {
-  if (h.type === "topic") go(`/topic/${h.id}`);
+  if (h.type === "topic") goTopic(h.id);
   else if (h.type === "skill") showSkill(h.topicId, h.id);
   else if (h.type === "note") go(`/notebook/${h.id}`);
   else if (h.type === "source") openSource(h.topicId, h.id, h.anchor);
   else if (h.type === "card") go(`/cards?topic=${h.topicId}&list`);
-  else go(`/topic/${h.topicId}?m=${h.id}`);
+  else go(`${chatPath(h.topicId, h.chat)}?m=${h.id}`);
 }
+const topicMenu = () => document.querySelector<HTMLElement>('[data-menu="topics"]')?.click();
 
 // ── Keys ──────────────────────────────────────────────────────────────────
 
 export function Keys() {
   const quick = peek().app?.prefs.enter === "send";
   const groups: [string, [string, string][]][] = [
-    ["Anywhere", [["Ctrl+K", "Search everything, or do something"], ["?", "These shortcuts"], ["Alt+T", "Today"], ["Alt+N", "Learn something new"], ["Alt+C", "Memory cards"], ["Alt+B", "Notebook"], ["Alt+W", "Close the open topic"]]],
-    ["In a lesson", [["/", "Write to the tutor"], ...(quick ? [["Enter", "Send"], ["Shift+Enter", "New line"]] : [["Enter", "New line"], ["Ctrl+Enter", "Send"]]) as [string, string][], ["Alt+1 to 5", "Map, reader, library, notes, tools"], ["Alt+0", "Show or hide the side pane"]]],
+    ["Anywhere", [["Ctrl+K", "Search everything, or do something"], ["?", "These shortcuts"], ["Alt+T", "Today"], ["Alt+O", "All topics"], ["Alt+N", "Learn something new"], ["Alt+C", "Memory cards"], ["Alt+B", "Notebook"], ["Alt+W", "Close the open topic"]]],
+    ["In a chat", [["Alt+Enter", "New chat in this topic"], ["/", "Write to the tutor"], ...(quick ? [["Enter", "Send"], ["Shift+Enter", "New line"]] : [["Enter", "New line"], ["Ctrl+Enter", "Send"]]) as [string, string][], ["Alt+1 to 5", "Map, reader, library, notes, tools"], ["Alt+0", "Show or hide the side pane"], ["Left, Right", "Turn a part of a book, in the reader"]]],
     ["While you write", [["[[", "Link to a note, source, skill or unit"], ["/", "Commands, at the start of a line"], ["\\", "Signs for formulas, inside $ $"], ["Ctrl+B, Ctrl+I", "Bold, italic"], ["Ctrl+E", "Code"], ["Ctrl+Shift+M", "Formula"], ["Ctrl+Shift+H", "Highlight"], ["Ctrl+Shift+L", "Link"], ["Tab, Shift+Tab", "Move a list item in or out"], ["Ctrl+click", "Follow a link"]]],
     ["Cards", [["Space", "Show the answer"], ["1 to 4", "Forgotten, hard, good, easy"], ["U", "Take the last one back"]]],
   ];
@@ -131,9 +136,11 @@ export function useKeys() {
       if (e.altKey && !ctrl) {
         const to = { KeyT: "/today", KeyN: "/new", KeyC: "/cards", KeyB: "/notebook" }[e.code], tab = (["map", "reader", "library", "notes", "tools"] as const)[Number(/^Digit([1-5])$/.exec(e.code)?.[1] ?? 0) - 1];
         if (to) { e.preventDefault(); go(to); }
+        else if (e.code === "KeyO") { e.preventDefault(); topicMenu(); }
+        else if (e.key === "Enter" && id) { e.preventDefault(); void openChat(id, { kind: "talk" }); }
         else if (e.code === "KeyW" && id) { e.preventDefault(); closeTab(id); }
         else if (id && tab) { e.preventDefault(); showIn(id, tab); }
-        else if (id && e.code === "Digit0") { e.preventDefault(); localStorage.setItem("pane.open", localStorage.getItem("pane.open") === "0" ? "1" : "0"); set({}); }
+        else if (id && e.code === "Digit0") { e.preventDefault(); if (narrow()) { set({ side: peek().side ? 0 : id }); return; } const key = paneKey(id), open = (localStorage.getItem(key) ?? (key === "pane.open" ? "1" : "0")) === "1"; localStorage.setItem(key, open ? "0" : "1"); set({}); }
         return;
       }
       if (typing || ctrl) return;

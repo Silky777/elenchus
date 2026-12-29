@@ -1,0 +1,15 @@
+/** What the app asks once about the learner, for all topics. Every question can be left out. */
+export interface AboutQuestion { key: string; /** How agents read it. */ short: string; question: string; why: string; options: string[]; many?: boolean }
+
+export const ABOUT: AboutQuestion[] = [
+  { key: "work", short: "What they do", question: "What do you do, and what have you done before?", why: "Examples come from there", options: [] },
+  { key: "school", short: "How far they got with mathematics and science", question: "How far did you get with mathematics and science, and how much of it is still there?", why: "Many subjects lean on it", options: ["School, mostly forgotten", "School, still solid", "Some at university", "A degree with a lot of it"] },
+  { key: "languages", short: "Languages they read and speak", question: "Which languages do you read well, and in which do you want to be taught?", why: "For sources, and for the lessons", options: [] },
+  { key: "reasons", short: "Why they learn", question: "What do you mostly learn for?", why: "It decides how deep and how practical things get", options: ["To make or build something", "For my work", "For an exam or a degree", "To teach it to others", "Because I want to understand it"], many: true },
+  { key: "opening", short: "How they like a new idea to begin", question: "How do you like a new idea to begin?", why: "The tutor starts there and changes it when it doesn't help", options: ["With a concrete example", "With a problem to try", "With a picture or a diagram", "With the general principle", "With where it came from"], many: true },
+  { key: "stuck", short: "When they are stuck", question: "What helps you when you are stuck?", why: "Before two misses you get questions and hints, never the answer", options: ["Time to think, without a hint", "A smaller question", "A simpler case", "Another way to look at it"], many: true },
+  { key: "stops", short: "What usually makes them stop", question: "When you have stopped learning something before, what was it?", why: "So that the plan can work around it", options: ["Too little time", "It got too hard", "It got boring", "I couldn't see what it was for", "I forgot what I had learned"], many: true },
+  { key: "time", short: "When and how long they learn", question: "When do you learn, and how long at a time?", why: "Sessions and reading get that size", options: ["Short pieces, every day", "About an hour, most days", "Long sessions, a few times a week", "It changes a lot"] },
+  { key: "tools", short: "What they have at hand", question: "What do you have at hand?", why: "Practice away from the screen depends on it", options: ["Pen and paper", "A tablet to draw on", "A programming environment", "An instrument", "A workshop or a kitchen", "People to practise with"], many: true },
+  { key: "needs", short: "What the tutor should respect", question: "Is there anything else a tutor should know?", why: "Dyslexia, colour vision, strain, what you can't stand in teachers", options: [] },
+];

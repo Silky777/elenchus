@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { get } from "./api.ts";
 import { Bar } from "./app.tsx";
+import { openChat } from "./chats.tsx";
+import { Markdown } from "./markdown.tsx";
 import { attempt, go, useStore } from "./store.ts";
 import type { Progress } from "./types.ts";
-import { ago, minutes, plural, showSkill } from "./ui.tsx";
+import { ago, minutes, plural, showSkill, VERDICTS } from "./ui.tsx";
 
 /** What the time went into, what stayed and what comes back. Nothing here is a score. */
 export function ProgressPage() {
@@ -24,10 +26,37 @@ export function ProgressPage() {
       </div>
       <Weeks p={p} />
       <Ahead p={p} />
+      <Mistakes p={p} topicId={topicId} />
+      <Sure p={p} />
       {p.gained.length > 0 && <section><h2>Reached in the last 30 days</h2><div className="list">{p.gained.map((s) => <button key={s.id} className="item2" onClick={() => showSkill(s.topicId, s.id)}><span className="grow"><span className="t">{s.title}</span>{!topicId && <span className="small faint">{s.topic}</span>}</span><span className="small faint">{ago(s.at)}</span></button>)}</div></section>}
       {p.topics.length > 0 && <section><h2>{topicId ? "This topic" : "Topics"}</h2><div className="tablebox"><table className="table"><thead><tr><th>Topic</th><th>At your goal</th><th>Last 7 days</th><th>Last 4 weeks</th><th>At this pace</th></tr></thead><tbody>{p.topics.map((t) => (
         <tr key={t.id}><td><button className="cut" onClick={() => go(`/topic/${t.id}`)}>{t.title}</button></td><td><span className="row"><Bar part={t.skills ? t.atTarget / t.skills : 0} /><span>{t.atTarget} of {t.skills}</span></span></td><td>{minutes(t.week)}{t.hoursWeek ? <span className="faint"> of {t.hoursWeek} h</span> : ""}</td><td>{minutes(t.month)}</td><td>{t.end && t.atTarget < t.skills ? <>{finish(t.end.weeks)}{t.end.by !== "pace" && <span className="faint"> by your hours a week</span>}</> : <span className="faint">–</span>}</td></tr>))}</tbody></table></div></section>}
     </div></div>
+  );
+}
+/** What went wrong last and hasn't been put right. The answer of the learner stands there, never the right one. */
+function Mistakes({ p, topicId }: { p: Progress; topicId: number }) {
+  const [most, setMost] = useState(6);
+  if (!p.mistakes.length && !p.covered.length) return null;
+  return (
+    <section><h2>Still open from your answers</h2><p className="small faint">Your last answer on these skills wasn't right yet. The ones you were certain about come first, because those stick the longest.</p>
+      {p.mistakes.length > 0 && <div className="list">{p.mistakes.slice(0, most).map((m) => <details key={m.id} className="miss"><summary><span className={`small ${VERDICTS[m.verdict]?.[1]}`}>{VERDICTS[m.verdict]?.[0]}</span><span className="grow"><span className="t">{m.skill}</span><span className="small faint">{[topicId ? "" : m.topic, m.certain && "you were certain", ago(m.at)].filter(Boolean).join(" · ")}</span></span></summary>
+        <div className="open"><Markdown text={m.prompt} />{m.quote && <div className="quote">{m.quote}</div>}{m.note && <div className="small dim">{m.note}</div>}<div className="row wrap"><button className="btn sm" title="In a chat of its own, beside the lessons" onClick={() => void openChat(m.topicId, { kind: "talk", skill: m.skillId })}>Work on it</button><button className="btn sm plain" onClick={() => showSkill(m.topicId, m.skillId)}>All answers on this skill</button></div></div></details>)}</div>}
+      {p.mistakes.length > most && <button className="btn sm plain" style={{ justifySelf: "start" }} onClick={() => setMost(most + 20)}>Show more</button>}
+      {p.covered.length > 0 && <p className="small faint">Answers from {p.covered.join(", ")} are held back, because a question is waiting there.</p>}
+    </section>
+  );
+}
+
+/** Whether being sure and being right go together. */
+function Sure({ p }: { p: Progress }) {
+  const n = p.calibration.reduce((x, c) => x + c.n, 0), part = (c: { n: number; right: number }) => c.right / Math.max(1, c.n), [guess, , certain] = p.calibration;
+  if (n < 10) return null;
+  const says = certain.n >= 8 && part(certain) < 0.8 ? "When you are certain you are wrong more often than it feels. Before you send such an answer, look for the case where it would fail." : guess.n >= 8 && part(guess) > 0.6 ? "Your guesses are mostly right. You know more than you think, so trust the first step and check it." : "";
+  return (
+    <section><h2>How sure you were, and how often you were right</h2>
+      <div className="tablebox"><table className="table"><thead><tr><th>You said</th><th>Right</th><th>Answers in 90 days</th></tr></thead><tbody>{p.calibration.map((c) => <tr key={c.confidence}><td>{c.confidence[0].toUpperCase() + c.confidence.slice(1)}</td><td>{c.n < 5 ? <span className="faint">too few to say</span> : <span className="row"><Bar part={part(c)} kind="usage" /><span>{Math.round(part(c) * 100)}%</span></span>}</td><td>{c.n}</td></tr>)}</tbody></table></div>
+      {says && <p className="small dim">{says}</p>}</section>
   );
 }
 const finish = (weeks: number) => new Date(Date.now() + weeks * 7 * 86400_000).toLocaleDateString(undefined, { month: "long", year: "numeric" });

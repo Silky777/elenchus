@@ -4,12 +4,19 @@ import { z } from "zod";
 import type { App, Choice } from "../app.ts";
 import { ROOT } from "../config.ts";
 import type { Row } from "../db.ts";
-import type { AgentProcess } from "../providers/index.ts";
+import { prefsOf } from "../prefs.ts";
+import type { AgentProcess, TurnResult } from "../providers/index.ts";
+import { AUTO, type Picked } from "../roster.ts";
+import { LARGE_PLAN, leaning, plannerNeed, type Demand, type Phase } from "../../shared/pick.ts";
 import { hoursInAll, questionsFor, tooCoarse, tooLarge, UNIT_HOURS, unitsFor } from "../../shared/plan.ts";
 import { LEVELS } from "../../shared/rules.ts";
 import { ok, Refused, type Tool, type ToolResult } from "../tools.ts";
 import { inert } from "./brief.ts";
-import { concrete, factsOf, planText, saveOutline, saveUnit, setFacts, sizeOf, unitNow, unitText, type NewStage, type NewUnit } from "./plan.ts";
+import { chaptersOf, missingChapters, titleOf, type Covers } from "../../shared/book.ts";
+import { contentsOf, outlineOf } from "../sources/library.ts";
+import { askingOf, concrete, factsOf, planText, roundsLeft, saveOutline, saveUnit, setFacts, sizeOf, unitBefore, unitNow, unitText, type Covered, type NewStage, type NewUnit, type PlanFacts, type PlanQuestion } from "./plan.ts";
+import { booksText } from "../sources/books.ts";
+import { learnerLines } from "../about.ts";
 import { skillsOf, stagesOf, unitsOf } from "./state.ts";
 import { LOOK_AT_PLAN, TUTOR_TOOLS, WRITE_UNIT, type Turn } from "./tools.ts";
 import type { Tutor } from "./tutor.ts";
@@ -17,12 +24,15 @@ import type { Tutor } from "./tutor.ts";
 const TOOLS: Tool[] = [
   {
     name: "ask_learner",
-    description: "Ask the learner before you plan. Only once, only at the start, only what changes the plan. It ends your turn.",
+    description: "Ask the learner before you plan. The app tells you how many rounds you have and how many questions fit into one. It ends your turn; the answers come with the next one.",
     input: z.object({
       questions: z.array(z.object({
-        question: z.string().min(8).max(300),
-        options: z.array(z.string().max(80)).max(5).default([]).describe("Likely answers to pick from. They can always write their own."),
-      })).min(1).max(4),
+        question: z.string().min(8).max(400),
+        why: z.string().max(200).default("").describe("To the learner, in a few words: what in the plan depends on it. Only where it isn't obvious"),
+        kind: z.enum(["one", "many", "text", "scale"]).default("one").describe("one: pick one option. many: pick several. text: they write, also for a small task that shows where they stand. scale: 1 to 5"),
+        options: z.array(z.string().max(120)).max(8).default([]).describe("For one and many: likely answers. They can always write their own."),
+        low: z.string().max(60).optional().describe("For scale: what 1 means"), high: z.string().max(60).optional().describe("For scale: what 5 means"),
+      })).min(1).max(8),
     }),
   },
   {
@@ -37,13 +47,21 @@ const TOOLS: Tool[] = [
         id: z.number().int().optional(),
         title: z.string().min(2).max(120),
         outcome: z.string().min(15).max(500).describe("What the learner can make, solve, read or do at the end of it, concretely"),
-        units: z.array(z.object({ id: z.number().int().optional(), title: z.string().min(2).max(140), aim: z.string().min(10).max(400).describe("What it is for and how far it goes") })).min(1),
+        units: z.array(z.object({ id: z.number().int().optional(), title: z.string().min(2).max(140), aim: z.string().min(10).max(400).describe("What it is for and how far it goes"),
+          covers: z.array(z.object({ source: z.number().int(), sections: z.array(z.string()).min(1).max(60).describe("Section ids from the outline of the source") })).max(4).optional().describe("Only when the plan follows a book: the chapters or sections of it that this unit teaches. A unit that stays keeps what it had if you leave this out") })).min(1),
       })).min(1),
+      books: z.array(z.number().int()).max(4).optional().describe("Only when the goal is to learn one particular book or text of the library as a whole, or several: their ids. Every chapter then needs a unit, or a place in left_out"),
+      left_out: z.array(z.object({ source: z.number().int(), sections: z.array(z.string()).min(1).max(60), why: z.string().min(8).max(240).describe("To the learner: why their goal doesn't need it") })).max(20).optional().describe("Chapters of these books that no unit teaches"),
     }),
+  },
+  {
+    name: "name_chapters",
+    description: "Say where the chapters of a PDF begin when it has no contents that the app can read. Take them from its printed table of contents, then check with read_source on which page of the file each one really starts: printed page numbers are usually off by some.",
+    input: z.object({ source: z.number().int(), chapters: z.array(z.object({ section: z.string().regex(/^p\d+$/).describe("The page of the file where it begins, like p23"), title: z.string().min(2).max(100).describe("With its number, as in the book") })).min(2).max(120) }),
   },
   WRITE_UNIT,
   LOOK_AT_PLAN,
-  ...TUTOR_TOOLS.filter((t) => ["search_library", "read_source"].includes(t.name)),
+  ...TUTOR_TOOLS.filter((t) => ["search_library", "read_source", "add_source", "request_book"].includes(t.name)),
 ];
 
 /** So many units are written out at first. The others follow when the learner gets closer to them. */
@@ -55,7 +73,7 @@ const AT_ONCE = 3;
 /** Up to so many hours a plan is one stage. */
 const ONE_STAGE = 15;
 
-interface Job { busy: boolean; status: string; problem: string; reason: string; agent?: AgentProcess; stopped: boolean }
+interface Job { busy: boolean; status: string; problem: string; reason: string; agent?: AgentProcess; stopped: boolean; picked?: Picked; phase?: Phase; /** Books whose chapters the planner was asked to find. */ unread: Set<number> }
 
 /**
  * Makes and revises learning plans. The code leads through the work and the database holds what is done,
@@ -70,8 +88,8 @@ export class Planner {
   busy(topicId: number) { return !!this.#jobs.get(topicId)?.busy; }
   busyCount() { return [...this.#jobs.values()].filter((j) => j.busy).length; }
   view(topicId: number) {
-    const { busy = false, status = "", problem = "", reason = "" } = this.#jobs.get(topicId) ?? {};
-    return { busy, status, problem, reason };
+    const { busy = false, status = "", problem = "", reason = "", picked } = this.#jobs.get(topicId) ?? {};
+    return { busy, status, problem, reason, by: picked ? { provider: picked.account.provider, account: picked.account.name, model: picked.choice.model, effort: picked.choice.effort, why: picked.why, auto: picked.auto } : null };
   }
   stop(topicId: number) {
     const job = this.#jobs.get(topicId);
@@ -86,23 +104,38 @@ export class Planner {
     return factsOf(topic).choice ?? (this.app.db.setting("choice.planner") ? this.app.choice("planner") : this.tutor.choice(topic));
   }
 
-  answer(topicId: number, answers: string[]) {
-    const { db } = this.app, topic = this.#topic(topicId), asked = factsOf(topic).questions ?? [];
+  /** `then`: the learner wants to be asked more, or has said enough. */
+  answer(topicId: number, answers: string[], then?: "more" | "enough") {
+    const { db } = this.app, topic = this.#topic(topicId), facts = factsOf(topic), asked = facts.questions ?? [];
     if (topic.plan_state !== "asking") throw new Refused("The planner isn't waiting for answers.");
-    setFacts(db, topicId, { answers: asked.map((q, i) => ({ question: q.question, answer: String(answers[i] ?? "").trim().slice(0, 4000) || "(no answer)" })) });
+    const more = then === "more", { left } = roundsLeft(facts);
+    setFacts(db, topicId, {
+      answers: [...(facts.answers ?? []), ...asked.map((q, i) => ({ question: q.question, answer: String(answers[i] ?? "").trim().slice(0, 6000) || "(no answer)" }))],
+      questions: [], more, enough: then === "enough" || undefined, ...(more && !left ? { extra: (facts.extra ?? 0) + 1 } : {}),
+    });
     this.start(topicId);
   }
 
   /** Begins, goes on where it stopped, or changes a plan when there is a wish. */
-  start(topicId: number, o: { wish?: string; choice?: Choice | null } = {}) {
+  start(topicId: number, o: { wish?: string; choice?: Choice | null; asking?: unknown } = {}) {
     const { db } = this.app, topic = this.#topic(topicId);
     if (this.busy(topicId)) throw new Refused("The planner is already at work.");
     if (o.choice !== undefined) setFacts(db, topicId, { choice: o.choice });
+    if (o.asking) setFacts(db, topicId, { asking: askingOf(o.asking) });
     if (o.wish !== undefined) setFacts(db, topicId, { wish: o.wish.trim() || "Look the plan over.", checked: false, coarse: 0 });
     // A topic that was learned without a plan goes on while the plan is made.
     const running = topic.plan_state === "none" && !!db.get("SELECT 1 FROM checks WHERE topic_id=?", topicId);
     db.update("topics", topicId, { plan_state: "drafting", ...(running ? { plan_ok: 1 } : {}) });
     void this.#work(topicId, Math.max(0, this.#at(topicId)) + WRITE_AT_FIRST);
+  }
+  /** The learner wants to learn these books or texts: as the topic itself while there is no plan, or as a part of it. */
+  follow(topicId: number, books: number[], o: { choice?: Choice | null; asking?: unknown } = {}) {
+    const { db } = this.app, topic = this.#topic(topicId);
+    if (this.busy(topicId)) throw new Refused("The planner is already at work.");
+    const titles = books.map((id) => this.tutor.tools.source(topic, id).title as string);
+    setFacts(db, topicId, { books: [...new Set([...(factsOf(topic).books ?? []), ...books])] });
+    if (topic.plan_state === "asking") return;
+    this.start(topicId, stagesOf(db, topicId).length ? { ...o, wish: `Work ${titles.map((t) => `“${t}”`).join(" and ")} into the plan. Every chapter gets a place in it or a reason why it is left out, and what stands already isn't planned twice.` } : o);
   }
   /** The place of the learner's unit in the plan. */
   #at(topicId: number) { const here = unitNow(this.app.db, this.#topic(topicId)); return unitsOf(this.app.db, topicId).findIndex((u) => u.id === here?.id); }
@@ -125,7 +158,7 @@ export class Planner {
 
   /** `end`: how many units of the plan are to be written out, counted from its beginning. */
   async #work(topicId: number, end: number) {
-    const { db } = this.app, job: Job = { busy: true, status: "Starting", problem: "", reason: "", stopped: false };
+    const { db } = this.app, job: Job = { busy: true, status: "Starting", problem: "", reason: "", stopped: false, unread: new Set() };
     this.#jobs.set(topicId, job);
     const topic = () => this.#topic(topicId), changed = () => { this.app.topicChanged(topicId); this.app.emit({ type: "topics" }); };
     const show = (status: string) => { if (!job.stopped && job.status !== status) { job.status = status; this.app.emit({ type: "plan", topicId, plan: this.view(topicId) }); } };
@@ -134,35 +167,57 @@ export class Planner {
 
     const unwritten = () => unitsOf(db, topicId).slice(0, end).filter((u) => u.state === "later");
     let stage = "Thinking about the goal";
-    const say = async (text: string) => {
-      if (job.stopped) throw new Halt("stopped", "");
-      let opening = "";
-      if (!job.agent?.alive) {
-        opening = `${this.brief(topic())}\n\n`;
-        job.agent = await this.app.agent({
-          choice: this.choice(topic()), access: "research", system: readFileSync(join(ROOT, "prompts", "planner.md"), "utf8"),
-          grant: { tools: TOOLS, call: (tool, a) => { const t = topic(); const r = this.#call(t, tool, a); changed(); return Promise.resolve(r); } },
-        });
+    const { roster } = this.app, close = () => { job.agent?.close(); job.agent = undefined; };
+    /** One turn. `done`: what the turn is for is there already, so it needn't be repeated when an account gives out on the way. */
+    const say = async (text: string, phase: Phase, done: () => boolean = () => false, demand: Demand = 2) => {
+      const wanted = this.choice(topic()), auto = wanted.accountId === AUTO, units = unitsOf(db, topicId).length, need = plannerNeed(phase, { units, demand }), failed: string[] = [];
+      // On a long plan each part goes to the model it takes. On a short one it isn't worth beginning anew.
+      if (auto && job.picked && job.phase !== phase && units > LARGE_PLAN && leaning(need, prefsOf(db).lean).power !== job.picked.power) close();
+      job.phase = phase;
+      for (;;) {
+        if (job.stopped) throw new Halt("stopped", "");
+        let opening = "", run = 0, r: TurnResult;
+        const from = Date.now();
+        try {
+          if (!job.agent?.alive) {
+            opening = `${this.brief(topic())}\n\n`;
+            job.picked = roster.pick(wanted, need, { failed });
+            show(stage);
+            job.agent = await this.app.agent({
+              choice: job.picked.choice, access: "research", system: readFileSync(join(ROOT, "prompts", "planner.md"), "utf8"),
+              grant: { tools: TOOLS, call: async (tool, a) => { const r = await this.#call(topic(), tool, a); changed(); return r; } },
+            });
+          }
+          run = roster.begin("planner", topicId, job.picked!);
+          show(stage);
+          r = await job.agent.turn({ text: opening + text }, (e) => {
+            if (e.type === "tool" && e.state === "running" && /search|fetch|read_page/i.test(e.name) && !/library/i.test(e.name) && e.detail) show(`${/fetch|read/i.test(e.name) ? "Reading" : "Searching"}: ${e.detail}`);
+            else if (e.type === "tool" && e.state !== "running") show(stage);
+          });
+        } catch (e) { r = { ok: false, kind: "error", message: e instanceof Error ? e.message : String(e), text: "" }; }
+        if (run) roster.end(run, { ok: r.ok, reason: r.ok ? "" : r.kind, seconds: (Date.now() - from) / 1000 });
+        if (job.stopped) throw new Halt("stopped", "");
+        if (r.ok) return;
+        const p = job.picked!;
+        roster.failed(p, r.kind, r.message);
+        failed.push(`${p.choice.accountId} ${p.choice.model}`);
+        close();
+        if (!p.auto || failed.length > 2 || !roster.spare({ failed })) throw new Halt(r.kind, r.message);
+        db.event("failure", topicId, `planner: ${p.account.provider} ${r.kind}: ${r.message}`);
+        if (done()) return;
       }
-      show(stage);
-      const r = await job.agent.turn({ text: opening + text }, (e) => {
-        if (e.type === "tool" && e.state === "running" && /search|fetch/i.test(e.name) && !/library/i.test(e.name) && e.detail) show(`${/fetch/i.test(e.name) ? "Reading" : "Searching"}: ${e.detail}`);
-        else if (e.type === "tool" && e.state !== "running") show(stage);
-      });
-      if (job.stopped) throw new Halt("stopped", "");
-      if (!r.ok) throw new Halt(r.kind, r.message);
     };
 
     try {
       const facts = factsOf(topic());
       if (facts.wish) {
         stage = "Changing the plan";
-        await say(`<app>\nThe plan is to be revised. The reason: ${inert(facts.wish)}\n${facts.notes?.length ? `The tutor noted:\n${facts.notes.map((n) => `- ${inert(n)}`).join("\n")}\n` : ""}Read the units that matter with look_at_plan. Change the outline with set_outline if stages or units change, and the skills with write_unit. New units get their skills in the next turn.\n</app>`);
+        await say(`<app>\nThe plan is to be revised. The reason: ${inert(facts.wish)}\n${facts.notes?.length ? `The tutor noted:\n${facts.notes.map((n) => `- ${inert(n)}`).join("\n")}\n` : ""}Read the units that matter with look_at_plan. Change the outline with set_outline if stages or units change, and the skills with write_unit. New units get their skills in the next turn.\n</app>`, "revise");
         setFacts(db, topicId, { wish: undefined, notes: [] });
       } else if (!stagesOf(db, topicId).length) {
         const done = () => topic().plan_state === "asking" || stagesOf(db, topicId).length > 0;
-        await say(`<app>\n${facts.answers ? "The learner has answered your questions. " : "Begin with the scope: ask the learner first if you have to. "}Otherwise research and set the outline, all the way to the goal.\n</app>`);
-        if (!done()) await say("<app>\nThere is no outline yet. Call set_outline now.\n</app>");
+        await say(`<app>\n${this.#scope(facts)}\n</app>`, "outline", done);
+        if (!done()) await say("<app>\nThere is no outline yet. Call set_outline now.\n</app>", "outline", done);
         if (!done()) throw new Halt("error", "The planner ended without an outline.");
         if (topic().plan_state === "asking") return;
       }
@@ -171,7 +226,7 @@ export class Planner {
         for (let idle = 0, open = unwritten(); open.length; open = unwritten()) {
           const batch = open.filter((u) => u.stage_id === open[0].stage_id).slice(0, AT_ONCE), all = unitsOf(db, topicId);
           stage = `Writing unit ${all.findIndex((u) => u.id === open[0].id) + 1} of ${all.length}: ${open[0].title}`;
-          await say(`<app>\nWrite these units now, with one write_unit call each:\n${batch.map((u) => `- unit ${u.id} "${u.title}": ${u.aim}`).join("\n")}\nTake as many skills and steps as each really needs.${factsOf(topic()).language ? ` Write in this language: ${inert(factsOf(topic()).language!)}.` : ""}\n</app>`);
+          await say(`<app>\nWrite these units now, with one write_unit call each:\n${batch.map((u) => `- unit ${u.id} "${u.title}": ${u.aim}${this.#teaches(u)}`).join("\n")}\n${batch.some((u) => coversOf(u).length) ? "Read these parts of the book with read_source first, as far as you need them to name its real steps, definitions and exercises.\n" : ""}Take as many skills and steps as each really needs.${factsOf(topic()).language ? ` Write in this language: ${inert(factsOf(topic()).language!)}.` : ""}\n</app>`, "write", () => !batch.some((b) => unwritten().some((u) => u.id === b.id)), Math.max(...batch.map((b) => b.demand)) as Demand);
           const left = batch.filter((b) => unwritten().some((u) => u.id === b.id)).length;
           if (left < batch.length) idle = 0;
           else if (++idle > 1) throw new Halt("error", "The planner stopped writing before the plan was complete.");
@@ -182,7 +237,7 @@ export class Planner {
       for (let round = 0; !factsOf(topic()).checked; round++) {
         stage = "Checking the whole plan";
         const size = this.#size(topic());
-        await say(`<app>\nThe plan as it stands:\n${this.#titles(topic())}\n\n${size.text}\n\nNow check it as a strict colleague would, against the goal and against the courses and books you compared. Look for gaps, missing foundations, skills that are really several, repetitions and a wrong order, and repair them with set_outline and write_unit.${topic().plan_ok ? " The learner has already begun: leave the unit they are in as it is." : ""} If it holds, change nothing.\n</app>`);
+        await say(`<app>\nThe plan as it stands:\n${this.#titles(topic())}\n\n${size.text}\n\nNow check it as a strict colleague would, against the goal and against the courses and books you compared. Look for gaps, missing foundations, skills that are really several, repetitions and a wrong order, and repair them with set_outline and write_unit.${topic().plan_ok ? " The learner has already begun: leave the unit they are in as it is." : ""} If it holds, change nothing.\n</app>`, "check");
         await write();
         setFacts(db, topicId, { checked: round >= 1 || !this.#size(topic()).off });
       }
@@ -193,18 +248,34 @@ export class Planner {
       job.problem = job.reason === "stopped" ? "You stopped it. What is written so far is kept." : e instanceof Error ? e.message.slice(0, 800) : String(e);
       if (job.reason !== "stopped") db.event("failure", topicId, `planner: ${job.problem}`);
     } finally {
-      job.agent?.close();
+      close();
       Object.assign(job, { busy: false, status: "", agent: undefined });
       if (db.get("SELECT 1 FROM topics WHERE id=?", topicId)) changed();
     }
+  }
+
+  /** What the planner is told about the questions it can still ask. */
+  #scope(f: PlanFacts): string {
+    const { left, most } = roundsLeft(f), had = f.answers?.length ? "The learner has answered your questions; the answers are above. " : "";
+    if (f.enough) return `${had}They have said that this is enough. Ask nothing more, research and set the outline, all the way to the goal.`;
+    if (!left) return `${had}Research and set the outline now, all the way to the goal.`;
+    const room = `ask_learner takes up to ${most} questions at once, and you have ${left} round${left > 1 ? "s" : ""} left.`;
+    if (f.more) return `${had}They want you to ask more before you plan. ${room} Go deeper where their answers leave something open that would change the plan.`;
+    if (f.asking === "thorough") return `${had}They want to be asked thoroughly. ${room} ${had ? "Build on what they said: ask what follows from it, and set small tasks that show where they really stand. As soon as another answer wouldn't change the plan, set the outline." : "Begin with what it is for, where they stand and what they have."}`;
+    return `${had}${had ? "Ask another round only if something is still open that would change the plan a lot; otherwise research" : "Begin with the scope: ask the learner first if you have to. Otherwise research"} and set the outline, all the way to the goal. ${room}`;
   }
 
   #call(topic: Row, tool: Tool, a: any): ToolResult | Promise<ToolResult> {
     const { db } = this.app;
     switch (tool.name) {
       case "ask_learner": {
-        if (factsOf(topic).answers || stagesOf(db, topic.id).length) throw new Refused("You have asked already, or the outline stands. Decide for yourself now.");
-        setFacts(db, topic.id, { questions: a.questions });
+        const facts = factsOf(topic), { left, most } = roundsLeft(facts);
+        if (topic.plan_state === "asking") throw new Refused("They have your questions already. End your turn now.");
+        if (!left || stagesOf(db, topic.id).length) throw new Refused("You have asked enough, or the outline stands. Decide for yourself now.");
+        if (a.questions.length > most) throw new Refused(`That is ${a.questions.length} questions. Take the ${most} that change the plan most.`);
+        const bare = (a.questions as PlanQuestion[]).find((q) => ["one", "many"].includes(q.kind!) && q.options.length < 2);
+        if (bare) throw new Refused(`"${bare.question}" has nothing to pick from. Give it options, or make its kind text.`);
+        setFacts(db, topic.id, { questions: a.questions, rounds: (facts.rounds ?? 0) + 1, more: false });
         db.update("topics", topic.id, { plan_state: "asking" });
         return ok("The learner sees your questions. End your turn now without another word; you get the answers when you go on.");
       }
@@ -214,12 +285,25 @@ export class Planner {
         if (n > fit.most) throw new Refused(`${n} units for ${a.hours} hours: that is too much for this goal. A unit is at least ${UNIT_HOURS.least} hours of work, so there is room for ${fit.most === 1 ? "one" : `at most ${fit.most}`}. Keep the estimate. Stay with what the goal asks for, leave out neighbouring topics, and join units.`);
         if (n < fit.least) throw new Refused(`${n} units for ${a.hours} hours: each would take ${Math.round(a.hours / n)} hours and hide whole chapters. It takes at least ${fit.least} units, better more. Split them until each is one coherent piece of a few days to a few weeks. Lower the estimate only if it was wrong.`);
         if (a.stages.length > 1 && a.hours <= ONE_STAGE) throw new Refused(`For ${a.hours} hours one stage is enough: every stage ends with a checkpoint. Put the units into one.`);
-        this.tutor.changed(topic.id, () => saveOutline(db, topic.id, a.stages as NewStage[], "agent"));
-        setFacts(db, topic.id, { language: a.language, summary: a.summary, hours: a.hours, basis: a.basis });
+        const books = this.#follow(topic, a);
+        this.tutor.changed(topic.id, () => saveOutline(db, topic.id, books.stages, "agent"));
+        setFacts(db, topic.id, { books: books.ids, leftOut: books.leftOut, language: a.language, summary: a.summary, hours: a.hours, basis: a.basis });
         return ok(`Saved.\n${planText(db, this.#topic(topic.id))}\nEnd your turn. The app tells you which units to write.`);
+      }
+      case "name_chapters": {
+        const s = this.tutor.tools.source(topic, a.source), outline = outlineOf(s), pages = new Map((a.chapters as { section: string; title: string }[]).map((c) => [c.section, c.title.trim()]));
+        if (s.kind !== "pdf") throw new Refused("The app knows the sections of this source already.");
+        const none = [...pages.keys()].find((p) => !outline.some((o) => o.anchor === p));
+        if (none) throw new Refused(`The file has no page ${none}. It ends with ${outline.at(-1)?.anchor}.`);
+        db.update("sources", s.id, { outline: JSON.stringify(outline.map((o) => { const page = `Page ${o.anchor.slice(1)}`, title = pages.get(o.anchor); return { anchor: o.anchor, depth: o.depth, heading: title ? `${page}: ${title}` : page, ...(title ? { rank: 1 } : {}) }; })) });
+        const seen = chaptersOf(outlineOf(this.tutor.tools.source(topic, s.id)));
+        return ok(`Kept. The learner has them as the contents of the PDF, too. As chapters count: ${seen.map((c) => `${c.anchor} "${c.title}"`).join(", ")}.`);
       }
       case "write_unit": {
         concrete(a.skills);
+        this.tutor.tools.readable(topic, a.reading);
+        const covers = coversOf(unitsOf(db, topic.id).find((u) => u.id === a.unit)), silent = [...new Set(covers.map((c) => c.source))].find((id) => !(a.reading ?? []).some((r: any) => r.source === id));
+        if (silent) throw new Refused(`This unit teaches from source ${silent}: ${covers.filter((c) => c.source === silent).map((c) => `${c.section} "${c.title}"`).join(", ")}. Give its reading: which sections, and whether they come before or after the learner has tried by themselves.`);
         this.tutor.changed(topic.id, () => saveUnit(db, topic.id, a.unit, a as NewUnit & { skills: [] }, "agent"));
         return ok(`Saved unit ${a.unit}: ${a.skills.length} skills, ${a.skills.reduce((n: number, s: any) => n + s.steps.length, 0)} steps.`);
       }
@@ -228,8 +312,50 @@ export class Planner {
         if (a.unit && !u) throw new Refused(`There is no unit ${a.unit}.`);
         return ok(u ? unitText(db, topic, u) : planText(db, topic));
       }
-      default: return (this.tutor.tools as any)[tool.name]({} as Turn, a, topic);
+      default: return (this.tutor.tools as any)[tool.name]({ cards: [] } as Partial<Turn> as Turn, a, topic);
     }
+  }
+
+  /** A plan that follows a book has a place for every chapter of it, or a reason why not. */
+  #follow(topic: Row, a: any): { ids: number[]; stages: NewStage[]; leftOut: (Covered & { why: string })[] } {
+    const { db } = this.app, facts = factsOf(topic), ids: number[] = [...new Set([...(facts.books ?? []), ...(a.books ?? [])] as number[])].filter((id) => db.get("SELECT 1 FROM sources WHERE id=? AND topic_id=? AND state='ready'", id, topic.id));
+    const outlines = new Map(ids.map((id) => [id, outlineOf(this.tutor.tools.source(topic, id))]));
+    const flat = (list: Covers[]): Covered[] => list.flatMap((c) => {
+      const outline = outlines.get(c.source) ?? outlineOf(this.tutor.tools.source(topic, c.source));
+      return c.sections.map((x) => {
+        const o = outline.find((s) => s.anchor === x);
+        if (!o) throw new Refused(`Source ${c.source} has no section ${x}. read_source shows its sections.`);
+        return { source: c.source, section: x, title: titleOf(o) || o.heading };
+      });
+    });
+    const units = unitsOf(db, topic.id), stages = (a.stages as any[]).map((s) => ({ ...s, units: s.units.map((u: any) => ({ ...u, covers: u.covers ? flat(u.covers) : undefined })) })) as NewStage[];
+    const leftOut = a.left_out ? (a.left_out as (Covers & { why: string })[]).flatMap((x) => flat([x]).map((c) => ({ ...c, why: x.why.trim() }))) : (facts.leftOut ?? []);
+    const placed = [...stages.flatMap((s) => s.units).flatMap((u) => u.covers ?? coversOf(unitBefore(units, u))), ...leftOut];
+    for (const id of ids) {
+      const outline = outlines.get(id)!, chapters = chaptersOf(outline), s = this.tutor.tools.source(topic, id), unread = this.#jobs.get(topic.id)?.unread;
+      if (!chapters.length && s.kind === "pdf" && s.words > UNSEEN && unread && !unread.has(id)) {
+        unread.add(id);
+        throw new Refused(`The app can't see the chapters of source ${id}, because this PDF has no contents of its own. Read its printed table of contents with read_source, say with name_chapters where each chapter begins, and send the outline again with covers.`);
+      }
+      const missing = missingChapters(outline, chapters, placed.filter((c) => c.source === id).map((c) => c.section));
+      if (missing.length) throw new Refused(`${missing.length} of the ${chapters.length} chapters of source ${id} have no place in the plan: ${missing.slice(0, 40).map((c) => `${c.anchor} "${c.title}"`).join(", ")}${missing.length > 40 ? " and more" : ""}. Name each in the covers of the unit that teaches it, or in left_out with the reason.`);
+    }
+    return { ids, stages, leftOut: leftOut.filter((c) => ids.includes(c.source)) };
+  }
+  #teaches(u: Row): string {
+    const covers = coversOf(u);
+    if (!covers.length) return "";
+    const long = new Map([...new Set(covers.map((c) => c.source))].flatMap((id) => { const s = this.app.db.get("SELECT * FROM sources WHERE id=?", id); return s ? contentsOf(this.app.db, s).map((c) => [`${id} ${c.anchor}`, c.words] as const) : []; }));
+    return `\n  It teaches: ${covers.map((c) => `source ${c.source} ${c.section} "${inert(c.title)}"${long.get(`${c.source} ${c.section}`) ? ` (${about(long.get(`${c.source} ${c.section}`)!)} words)` : ""}`).join(", ")}`;
+  }
+  /** The contents of a book that the plan follows, as deep as there is room for. */
+  #book(s: Row): string {
+    const outline = outlineOf(s), chapters = contentsOf(this.app.db, s), head = `source ${s.id} [${s.kind}] "${s.title}"${s.byline ? ` by ${s.byline}` : ""}, ${s.words.toLocaleString("en")} words: ${Math.max(1, Math.round(s.words / 200 / 60))} hours of plain reading, before anything is worked out.`;
+    if (!chapters.length) return `${head}\n${!s.words ? "It is a scan without text, so you can't read it. Ask the learner for its table of contents if you don't know the book." : s.kind === "pdf" && s.words > UNSEEN ? "The app can't see its chapters, because the PDF has no contents of its own. Read the printed table of contents with read_source, then call name_chapters." : "It has no chapters."}`;
+    const level = (i: number) => outline[i].rank ?? outline[i].depth, named = chapters.map((c) => `${c.anchor} ${c.title} (${about(c.words)} words)`);
+    const inside = chapters.map((c) => outline.slice(c.from + 1, c.to + 1).filter((o, k) => titleOf(o) && !/^Page \d+$/.test(o.heading) && level(c.from + 1 + k) === level(c.from) + 1).map((o) => `${o.anchor} ${titleOf(o)}`).join("; "));
+    let room = 14_000 - named.join("\n").length;
+    return `${head} Its ${chapters.length} chapters:\n${named.map((n, i) => { const more = inside[i] && inside[i].length + 6 < room ? `: ${inside[i]}` : ""; room -= more.length; return `- ${n}${more}`; }).join("\n")}`;
   }
 
   /** All titles, so that the planner can judge the whole without reading it again. */
@@ -253,7 +379,8 @@ export class Planner {
   brief(topic: Row): string {
     const { db } = this.app, facts = factsOf(topic), skills = skillsOf(db, topic.id);
     const list = (rows: string[]) => rows.map((x) => `- ${x}`).join("\n"), part = (title: string, body: string) => (body ? `\n## ${title}\n${body}\n` : "");
-    const sources = db.all("SELECT id, kind, title, words, outline FROM sources WHERE topic_id=? AND state='ready' ORDER BY id LIMIT 20", topic.id).map((s) => {
+    const books = (facts.books ?? []).map((id) => db.get("SELECT * FROM sources WHERE id=? AND topic_id=? AND state='ready'", id, topic.id)).filter((s) => !!s);
+    const sources = db.all("SELECT id, kind, title, words, outline FROM sources WHERE topic_id=? AND state='ready' ORDER BY id LIMIT 20", topic.id).filter((s) => !books.some((b) => b.id === s.id)).map((s) => {
       const heads = (JSON.parse(s.outline) as { anchor: string; heading: string; depth: number }[]).filter((o) => o.depth <= 2);
       return `source ${s.id} [${s.kind}] "${s.title}", ${s.words} words${heads.length > 1 ? `. Sections: ${heads.slice(0, 80).map((h) => `${h.anchor} ${h.heading}`).join("; ").slice(0, 3000)}` : ""}`;
     });
@@ -264,15 +391,21 @@ export class Planner {
     return `<app>
 # What the learner wants to learn: ${inert(topic.title)}
 ${topic.goal ? `What they want to be able to do with it: ${inert(topic.goal)}\n` : ""}${topic.background ? `What they bring: ${inert(topic.background)}\n` : ""}${facts.language ? `Language of the plan: ${inert(facts.language)}\n` : ""}Depth: every skill to level ${topic.target} (${LEVELS[topic.target]}).
-${topic.hours_week ? `Time: about ${topic.hours_week} hours a week.\n` : ""}Today: ${new Date().toISOString().slice(0, 10)}.
+${topic.hours_week ? `Time: about ${topic.hours_week} hours a week.\n` : ""}${topic.until ? `They want to be there by ${topic.until}. Plan what the goal needs, and say in the summary if the time is too short for it.\n` : ""}Today: ${new Date().toISOString().slice(0, 10)}.
 ${part("Your questions and their answers", list((facts.answers ?? []).map((x) => `${inert(x.question)}\n  ${inert(x.answer)}`)))}${
-      part("About this learner", list(db.all("SELECT text FROM profile ORDER BY id DESC LIMIT 25").reverse().map((p) => inert(p.text))))}${
-      part("Their library", list(sources.map(inert)))}${
+      part("About this learner", list(learnerLines(db).map(inert)))}${
+      part(books.length > 1 ? "The books they want to learn as a whole. The plan follows them (see “Learning a book”)" : "The book they want to learn as a whole. The plan follows it (see “Learning a book”)", books.map((s) => inert(this.#book(s))).join("\n\n"))}${
+      part(books.length ? "The rest of their library" : "Their library", list(sources.map(inert)))}${part("Books you or the tutor asked for", booksText(db, topic.id))}${
       part("The plan so far", unitsOf(db, topic.id).length ? `${facts.hours ? `Your estimate was ${facts.hours} hours, based on: ${facts.basis}\n` : ""}${planText(db, topic)}` : "")}${
       part("What they have shown", list(shown.slice(0, 250)))}${part("Open misconceptions", list(wrong))}${part("Journals of units", list(journals))}${part("Handoffs of the last sessions", list(past))}
 </app>`;
   }
 }
+
+/** A PDF with more words than this has chapters, even when the app can't see them. */
+const UNSEEN = 15_000;
+const coversOf = (u?: Row) => JSON.parse(u?.covers ?? "[]") as Covered[];
+const about = (words: number) => (words < 1000 ? Math.max(100, Math.round(words / 100) * 100) : Math.round(words / 1000) * 1000).toLocaleString("en");
 
 class Halt extends Error {
   kind: string;

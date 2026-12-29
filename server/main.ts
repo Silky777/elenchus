@@ -4,23 +4,27 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { basename, extname, join } from "node:path";
 import { additionBy, additionRoutes, toolPage, TOOL_CSP } from "./additions/additions.ts";
 import { Maker, makerRoutes } from "./additions/maker.ts";
-import { App, type Choice, type Role } from "./app.ts";
+import { App } from "./app.ts";
 import { cardCounts, cardRoutes } from "./cards.ts";
-import { dataFolder, dataPath, DATA_DIR, PORT, PREVIEW, ROOT } from "./config.ts";
+import { dataFolder, dataPath, PORT, PREVIEW, ROOT } from "./config.ts";
 import { backup, now, openDb, type Row } from "./db.ts";
 import { CSP, HANDLED, json, readBody, Router, sendFile, trusted } from "./http.ts";
-import { listModels, locate, PROVIDER_NAME, PROVIDERS, readUsage, signedIn, signIn, type ModelOffer, type ProviderId, type UsageWindow } from "./providers/index.ts";
 import { noteRoutes } from "./notes.ts";
-import { idOf as id, textOf as text, topicBy } from "./params.ts";
+import { chatBy, idOf as id, textOf as text, topicBy } from "./params.ts";
+import { bookRoutes } from "./sources/books.ts";
+import { choiceFrom, rosterRoutes } from "./roster.ts";
+import { todayRoutes } from "./today.ts";
+import { ankiRoutes } from "./anki.ts";
+import { aboutRoutes } from "./about.ts";
 import { prefsOf, setPrefs } from "./prefs.ts";
 import { progressRoutes } from "./progress.ts";
 import { searchRoutes } from "./search.ts";
 import { Librarian } from "./sources/librarian.ts";
 import { saveOutline, type NewSkill, type NewStage } from "./tutor/plan.ts";
 import { Planner } from "./tutor/planner.ts";
-import { load, pasted, pdf, searchPassages, store } from "./sources/library.ts";
+import { load, store } from "./sources/library.ts";
 import { callTool, describe, Refused } from "./tools.ts";
-import { openQuestion, openSession } from "./tutor/state.ts";
+import { openQuestions, openSession } from "./tutor/state.ts";
 import { Tutor, type Act } from "./tutor/tutor.ts";
 import { exportTopic, olderMessages, skillEvidence, slim, topicRow, topicView } from "./view.ts";
 import { RESTART, Workshop } from "./workshop/workshop.ts";
@@ -32,49 +36,20 @@ const BOOT = randomUUID();
 // What conversations left behind when the app ended without a goodbye.
 for (const f of readdirSync(dataFolder("run"))) if (/^(agy-|system-)/.test(f)) rmSync(join(dataFolder("run"), f), { recursive: true, force: true });
 
-// ── Accounts: what is installed, signed in and left of the plan ───────────────
-
-interface Known { installed: boolean; signedIn: boolean | null; usage: UsageWindow[]; models: ModelOffer[]; checked: number; busy: string; error: string }
-const known = new Map<string, Known>();
-const facts = (id: string) => {
-  if (!known.has(id)) known.set(id, { installed: true, signedIn: null, usage: [], models: JSON.parse(db.setting(`models.${id}`) ?? "[]"), checked: 0, busy: "", error: "" });
-  return known.get(id)!;
-};
-async function refresh(id: string, force = false) {
-  const a = app.accounts().find((x) => x.id === id), k = facts(id);
-  if (!a || k.busy || (!force && Date.now() - k.checked < 5 * 60_000)) return;
-  k.busy = "Checking";
-  app.emit({ type: "accounts" });
-  try {
-    k.error = "";
-    k.installed = !!(await locate(a.provider));
-    k.signedIn = k.installed && (await signedIn(a));
-    if (k.signedIn) {
-      const [usage, models] = await Promise.allSettled([readUsage(a), listModels(a)]);
-      if (usage.status === "fulfilled") k.usage = usage.value;
-      if (models.status === "fulfilled" && models.value.length) { k.models = models.value; db.setSetting(`models.${id}`, JSON.stringify(k.models)); }
-      else if (models.status === "rejected") k.error = String(models.reason?.message ?? models.reason);
-    }
-  } catch (e) { k.error = e instanceof Error ? e.message : String(e); }
-  Object.assign(k, { busy: "", checked: Date.now() });
-  app.emit({ type: "accounts" });
-}
-const accountsView = () => app.accounts().map((a) => ({ ...a, own: !!a.home, providerName: PROVIDER_NAME[a.provider], ...facts(a.id) }));
-
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 const r = new Router();
 const topic = (s: string): Row => topicBy(db, s);
-for (const mount of [noteRoutes, cardRoutes, searchRoutes, progressRoutes, additionRoutes]) mount(r, app);
+for (const mount of [noteRoutes, cardRoutes, ankiRoutes, searchRoutes, progressRoutes, todayRoutes, additionRoutes, rosterRoutes, bookRoutes, aboutRoutes]) mount(r, app);
 makerRoutes(r, app, maker);
-const choiceOf = (c: any): Choice => ({ accountId: app.account(text(c?.accountId)).id, model: String(c?.model ?? ""), effort: String(c?.effort ?? "") });
+const choiceOf = (c: unknown) => choiceFrom(app, c);
 
 r.on("GET", "/api/health", () => ({ app: "elenchus", ok: true, boot: BOOT }));
 r.on("GET", "/api/state", () => ({
-  boot: BOOT, preview: PREVIEW, accounts: accountsView(), prefs: prefsOf(db), cards: cardCounts(db),
+  boot: BOOT, preview: PREVIEW, accounts: app.roster.view(), auto: app.roster.preview(), jev: app.jev.on, prefs: prefsOf(db), cards: cardCounts(db),
   topics: db.all("SELECT * FROM topics ORDER BY touched_at DESC").map((t) => topicRow(app, tutor, planner, t)),
   choices: { tutor: app.choice("tutor"), planner: app.choice("planner"), librarian: app.choice("librarian"), builder: app.choice("builder") },
-  ownChoices: { planner: !!db.setting("choice.planner"), librarian: !!db.setting("choice.librarian"), builder: !!db.setting("choice.builder") },
+  ownChoices: { tutor: !!db.setting("choice.tutor"), planner: !!db.setting("choice.planner"), librarian: !!db.setting("choice.librarian"), builder: !!db.setting("choice.builder") },
   workshop: { ideas: db.get("SELECT count(*) n FROM proposals WHERE state='suggested'")!.n, ready: db.get("SELECT count(*) n FROM proposals WHERE state='ready'")!.n, building: db.get("SELECT count(*) n FROM proposals WHERE state='building'")!.n },
 }));
 
@@ -83,7 +58,7 @@ r.on("PATCH", "/api/prefs", ({ body }) => { const next = setPrefs(db, body); app
 r.on("POST", "/api/topics", async ({ body }) => {
   const title = text(body.title, 300).trim();
   if (!title) throw new Refused("Say what you want to learn.");
-  const topicId = tutor.create({ title, goal: String(body.goal ?? ""), background: String(body.background ?? ""), target: Number(body.target), plan: !!body.plan, hoursWeek: hours(body.hoursWeek) });
+  const topicId = tutor.create({ title, goal: String(body.goal ?? ""), background: String(body.background ?? ""), target: Number(body.target), plan: !!body.plan, hoursWeek: hours(body.hoursWeek), until: dayFrom(body.until), asking: body.asking });
   if (body.choice) { const c = choiceOf(body.choice); db.update("topics", topicId, { account_id: c.accountId, model: c.model, effort: c.effort }); }
   let problem = "";
   if (body.url) await load(String(body.url)).then((l) => store(db, topicId, l, { addedBy: "learner" })).catch((e: Error) => { problem = e.message; });
@@ -92,16 +67,17 @@ r.on("POST", "/api/topics", async ({ body }) => {
   app.emit({ type: "topics" });
   return { id: topicId, problem };
 });
-r.on("GET", "/api/topics/:id", ({ params, query }) => { const v = topicView(app, tutor, planner, topic(params[0]).id)!; return slim({ ...v, search: librarian.view(v.id) }, query.get("known")); });
+r.on("GET", "/api/topics/:id", ({ params, query }) => { const at = topic(params[0]).id, v = topicView(app, tutor, planner, at, chatBy(db, at, query.get("chat")))!; app.roster.freshen(); return slim({ ...v, search: librarian.view(v.id) }, query.get("known")); });
 r.on("PATCH", "/api/topics/:id", ({ params, body }) => {
   const t = topic(params[0]), row: Row = {};
-  if (typeof body.draft === "string") row.draft = text(body.draft);
+  if (typeof body.draft === "string") { const chat = chatBy(db, t.id, body.chat); if (chat) db.update("chats", chat, { draft: text(body.draft) }); else row.draft = text(body.draft); }
   if (typeof body.title === "string" && body.title.trim()) row.title = body.title.trim().slice(0, 300);
   if (typeof body.goal === "string") row.goal = body.goal;
   if (typeof body.background === "string") row.background = body.background;
   if (typeof body.manner === "string") row.manner = body.manner.trim().slice(0, 4000);
   if (body.target === 4 || body.target === 5) row.target = body.target;
   if ("hoursWeek" in body) row.hours_week = hours(body.hoursWeek);
+  if ("until" in body) row.until = dayFrom(body.until);
   if (["active", "archived"].includes(body.state)) row.state = body.state === "active" && t.mastered_at ? "mastered" : body.state;
   if (body.choice === null) Object.assign(row, { account_id: null, model: null, effort: null });
   else if (body.choice) { const c = choiceOf(body.choice); Object.assign(row, { account_id: c.accountId, model: c.model, effort: c.effort }); }
@@ -112,9 +88,9 @@ r.on("PATCH", "/api/topics/:id", ({ params, body }) => {
 });
 r.on("DELETE", "/api/topics/:id", ({ params }) => {
   const t = topic(params[0]);
-  if (tutor.live(t.id).busy) throw new Refused("The tutor is still answering. Stop it first.");
+  if (tutor.busyIn(t.id)) throw new Refused("The tutor is still answering. Stop it first.");
   tutor.drop(t.id); librarian.stop(t.id); planner.stop(t.id);
-  backup(db, "before-update");
+  if (db.get("SELECT 1 FROM messages WHERE topic_id=? UNION ALL SELECT 1 FROM notes WHERE topic_id=? UNION ALL SELECT 1 FROM units WHERE topic_id=? LIMIT 1", t.id, t.id, t.id)) backup(db, "before-update");
   const files = db.all("SELECT file FROM sources WHERE topic_id=? AND file<>''", t.id).map((s) => s.file as string);
   db.run("DELETE FROM topics WHERE id=?", t.id);
   for (const f of files) if (!db.get("SELECT 1 FROM sources WHERE file=?", f)) rmSync(dataPath("files", basename(f)), { force: true });
@@ -127,15 +103,33 @@ r.on("POST", "/api/topics/:id/act", ({ params, body }) => {
   if (act.type === "answer") {
     text(act.text, 60_000);
     act.images = (act.images ?? []).map((f) => basename(String(f))).filter((f) => existsSync(dataPath("files", f))).slice(0, 6);
+    act.files = (Array.isArray(act.files) ? act.files : []).map(Number).filter(Number.isInteger);
     if (act.confidence && !["a guess", "fairly sure", "certain"].includes(act.confidence)) act.confidence = undefined;
   }
-  tutor.act(t.id, act);
+  tutor.act(t.id, act, chatBy(db, t.id, body.chat));
   if (act.type === "finish") { planner.keepAhead(t.id); setTimeout(() => workshop.maybeScout(), 60_000).unref(); }
   return {};
 });
-r.on("POST", "/api/topics/:id/stop", ({ params }) => { tutor.stop(topic(params[0]).id); return {}; });
-r.on("POST", "/api/topics/:id/takeback", ({ params }) => tutor.takeBack(topic(params[0]).id));
-r.on("GET", "/api/topics/:id/older", ({ params, query }) => olderMessages(db, topic(params[0]).id, Number(query.get("before")) || 0));
+r.on("POST", "/api/topics/:id/stop", ({ params, body }) => { const at = topic(params[0]).id; tutor.stop(at, chatBy(db, at, body.chat)); return {}; });
+r.on("POST", "/api/topics/:id/takeback", ({ params, body }) => { const at = topic(params[0]).id; return tutor.takeBack(at, chatBy(db, at, body.chat)); });
+r.on("GET", "/api/topics/:id/older", ({ params, query }) => { const at = topic(params[0]).id; return olderMessages(db, at, chatBy(db, at, query.get("chat")), Number(query.get("before")) || 0); });
+
+// Other chats next to the lessons
+r.on("POST", "/api/topics/:id/chats", ({ params, body }) => {
+  const at = topic(params[0]).id, chat = tutor.open(at, { kind: body.kind === "teach" ? "teach" : "talk", title: String(body.title ?? ""), skill: Number(body.skill) || undefined });
+  // The pupil speaks first. In a talk the learner does.
+  if (body.kind === "teach") tutor.act(at, { type: "go" }, chat);
+  return { id: chat };
+});
+r.on("PATCH", "/api/topics/:id/chats/:chat", ({ params, body }) => {
+  const at = topic(params[0]).id, chat = chatBy(db, at, id(params[1]));
+  if (typeof body.title === "string" && body.title.trim()) db.update("chats", chat, { title: body.title.trim().slice(0, 120) });
+  if (body.state === "closed") tutor.close(at, chat);
+  if (body.state === "open") db.update("chats", chat, { state: "open" });
+  app.topicChanged(at);
+  app.emit({ type: "topics" });
+  return {};
+});
 r.on("PUT", "/api/topics/:id/map", ({ params, body }) => {
   const t = topic(params[0]);
   if (openSession(db, t.id)?.mode === "assessment") throw new Refused("The map can't change during the assessment.");
@@ -149,15 +143,25 @@ r.on("PUT", "/api/topics/:id/map", ({ params, body }) => {
 });
 
 // The learning plan
+/** A day as 2027-06-30. */
+const dayFrom = (v: unknown) => (typeof v === "string" && /^\d{4}-\d\d-\d\d$/.test(v) && !Number.isNaN(Date.parse(v)) ? v : null);
 const hours = (v: unknown) => { const n = Number(v); return v === null || v === "" || !Number.isFinite(n) || n <= 0 ? null : Math.min(n, 100); };
 r.on("POST", "/api/topics/:id/plan", ({ params, body }) => {
   const t = topic(params[0]), choice = body.choice ? choiceOf(body.choice) : undefined;
   if (openSession(db, t.id)?.mode === "assessment") throw new Refused("The plan can't change during an assessment.");
   if (body.wish !== undefined && t.plan_state === "asking") throw new Refused("Answer the planner's questions first.");
-  planner.start(t.id, { choice, wish: body.wish === undefined ? undefined : text(body.wish, 4000) });
+  planner.start(t.id, { choice, wish: body.wish === undefined ? undefined : text(body.wish, 4000), asking: body.asking });
   return {};
 });
-r.on("POST", "/api/topics/:id/plan/answers", ({ params, body }) => { planner.answer(topic(params[0]).id, Array.isArray(body.answers) ? body.answers : []); return {}; });
+/** The plan is to follow books or texts that are in the library. */
+r.on("POST", "/api/topics/:id/plan/books", ({ params, body }) => {
+  const t = topic(params[0]), books = (Array.isArray(body.books) ? body.books : []).map(Number).filter(Number.isInteger);
+  if (!books.length) throw new Refused("Say which book.");
+  if (openSession(db, t.id)?.mode === "assessment") throw new Refused("The plan can't change during an assessment.");
+  planner.follow(t.id, books, { choice: body.choice ? choiceOf(body.choice) : undefined, asking: body.asking });
+  return {};
+});
+r.on("POST", "/api/topics/:id/plan/answers", ({ params, body }) => { planner.answer(topic(params[0]).id, Array.isArray(body.answers) ? body.answers : [], ["more", "enough"].includes(body.then) ? body.then : undefined); return {}; });
 r.on("POST", "/api/topics/:id/plan/stop", ({ params }) => { planner.stop(topic(params[0]).id); return {}; });
 r.on("POST", "/api/topics/:id/plan/agree", ({ params }) => { tutor.agree(topic(params[0]).id); return {}; });
 r.on("PUT", "/api/topics/:id/outline", ({ params, body }) => {
@@ -190,70 +194,20 @@ r.on("GET", "/api/topics/:id/export", ({ params, res }) => {
 });
 /** A source or the notebook was opened while a question is waiting: the answer is then not from memory. */
 r.on("POST", "/api/topics/:id/opened", ({ params }) => {
-  const t = topic(params[0]), q = openQuestion(db, t.id);
+  const t = topic(params[0]), open = openQuestions(db, t.id).filter((q) => !q.opened_book);
   if (openSession(db, t.id)?.mode === "assessment") throw new Refused("Sources stay closed during the assessment.");
   db.update("topics", t.id, { read_at: now() });
-  if (q?.state === "open" && !q.opened_book) { db.update("questions", q.id, { opened_book: 1 }); app.topicChanged(t.id); }
+  for (const q of open) db.update("questions", q.id, { opened_book: 1 });
+  if (open.length) app.topicChanged(t.id);
   return {};
 });
 /** A source or the notebook is in view. A review question that follows soon counts as helped. */
 r.on("POST", "/api/topics/:id/reading", ({ params }) => { db.update("topics", topic(params[0]).id, { read_at: now() }); return {}; });
 r.on("GET", "/api/skills/:id", ({ params }) => skillEvidence(db, id(params[0])) ?? {});
 
-// Sources
-r.on("POST", "/api/topics/:id/sources", async ({ params, body }) => {
-  const t = topic(params[0]);
-  const l = body.url ? await load(text(body.url, 4000)).catch((e: Error) => { throw new Refused(e.message); }) : await pasted(String(body.title ?? ""), text(body.text, 5_000_000));
-  if (!body.url && !l.doc.words) throw new Refused("Paste some text first.");
-  const source = store(db, t.id, l, { addedBy: "learner" });
-  app.topicChanged(t.id);
-  return { id: source };
-});
-r.on("POST", "/api/topics/:id/pdf", async ({ params, query, raw }) => {
-  const t = topic(params[0]);
-  const l = await pdf(raw, "", query.get("name") ?? "").catch((e: Error) => { throw new Refused(e.message); });
-  const source = store(db, t.id, l, { addedBy: "learner" });
-  app.topicChanged(t.id);
-  return { id: source, words: l.doc.words };
-});
+// Material: see server/sources/books.ts for what is read and marked in it
 r.on("POST", "/api/topics/:id/search", ({ params, body }) => { librarian.start(topic(params[0]).id, String(body.wish ?? "").slice(0, 2000)); return {}; });
 r.on("POST", "/api/topics/:id/search/stop", ({ params }) => { librarian.stop(topic(params[0]).id); return {}; });
-r.on("GET", "/api/topics/:id/find", ({ params, query }) => searchPassages(db, topic(params[0]).id, query.get("q") ?? "", 12).map((h) => ({ ...h, text: h.text.slice(0, 260) })));
-r.on("GET", "/api/sources", () => db.all("SELECT s.id, s.topic_id, s.kind, s.title, s.url, s.byline, s.why, s.state, s.words, s.opened_at, s.created_at, t.title topic FROM sources s JOIN topics t ON t.id=s.topic_id WHERE s.state='ready' ORDER BY s.id DESC"));
-const source = (s: string): Row => { const x = db.get("SELECT * FROM sources WHERE id=?", id(s)); if (!x) throw new Refused("This source doesn't exist."); return x; };
-r.on("GET", "/api/sources/:id", ({ params }) => {
-  const s = source(params[0]);
-  if (openSession(db, s.topic_id)?.mode === "assessment") throw new Refused("Sources stay closed during the assessment.");
-  if (!s.opened_at && s.state === "ready") db.update("sources", s.id, { opened_at: now() });
-  const { file, outline, ...rest } = s;
-  return { ...rest, hasFile: !!file, outline: JSON.parse(outline) };
-});
-r.on("GET", "/api/sources/:id/file", ({ params, req, res }) => {
-  const s = source(params[0]);
-  if (!s.file || !sendFile({ req, res }, dataFolder("files"), basename(s.file), { "content-disposition": "inline", "cache-control": "private, max-age=3600" })) throw new Refused("The file is gone.");
-  return HANDLED;
-});
-r.on("PATCH", "/api/sources/:id", ({ params, body }) => {
-  const s = source(params[0]), row: Row = {};
-  if (body.state === "ready") row.state = "ready";
-  if (typeof body.title === "string" && body.title.trim()) row.title = body.title.trim().slice(0, 300);
-  if (typeof body.place === "string") row.place = body.place.slice(0, 60);
-  db.update("sources", s.id, row);
-  if (row.state || row.title) app.topicChanged(s.topic_id);
-  return {};
-});
-r.on("DELETE", "/api/sources/:id", ({ params }) => {
-  const s = source(params[0]);
-  db.run("DELETE FROM sources WHERE id=?", s.id);
-  if (s.file) rmSync(dataPath("files", basename(s.file)), { force: true });
-  app.topicChanged(s.topic_id);
-  return {};
-});
-
-// What the tutor keeps about the learner
-r.on("GET", "/api/profile", () => db.all("SELECT * FROM profile ORDER BY id DESC"));
-r.on("POST", "/api/profile", ({ body }) => { const t = text(body.text, 2000).trim(); if (t) db.insert("profile", { text: t, created_at: now() }); return {}; });
-r.on("DELETE", "/api/profile/:id", ({ params }) => { db.run("DELETE FROM profile WHERE id=?", id(params[0])); return {}; });
 
 // Pictures in answers
 const IMAGES: [string, (b: Buffer) => boolean][] = [
@@ -271,50 +225,6 @@ r.on("POST", "/api/images", ({ raw }) => {
 r.on("GET", "/api/images/:name", ({ params, req, res }) => {
   if (![".png", ".jpg", ".gif", ".webp"].includes(extname(params[0])) || !sendFile({ req, res }, dataFolder("files"), basename(params[0]), { "cache-control": "private, max-age=31536000" })) throw new Refused("This picture is gone.");
   return HANDLED;
-});
-
-// Accounts and models
-r.on("POST", "/api/accounts/refresh", ({ body }) => { for (const a of app.accounts()) void refresh(a.id, !!body.force); return {}; });
-r.on("POST", "/api/accounts", ({ body }) => {
-  const provider = body.provider as ProviderId;
-  if (!PROVIDERS.includes(provider)) throw new Refused("Choose Claude, Codex or Antigravity.");
-  const name = text(body.name, 60).trim() || `${PROVIDER_NAME[provider]} ${app.accounts().filter((a) => a.provider === provider).length + 1}`;
-  const key = `${provider}-${randomUUID().slice(0, 8)}`;
-  db.run("INSERT INTO accounts(id,provider,name,home,position) VALUES (?,?,?,?,?)", key, provider, name, dataFolder("accounts", key), 10);
-  void startSignIn(key);
-  return { id: key };
-});
-async function startSignIn(key: string) {
-  const a = app.accounts().find((x) => x.id === key), k = facts(key);
-  if (!a || k.busy) return;
-  Object.assign(k, { busy: "Sign in in the browser window", error: "" });
-  app.emit({ type: "accounts" });
-  const done = await signIn(a).catch((e: Error) => ({ ok: false, message: e.message }));
-  Object.assign(k, { busy: "", error: done.ok ? "" : done.message });
-  await refresh(key, true);
-  if (!done.ok) { k.error = done.message; app.emit({ type: "accounts" }); }
-}
-r.on("POST", "/api/accounts/:id/signin", ({ params }) => { void startSignIn(params[0]); return {}; });
-r.on("PATCH", "/api/accounts/:id", ({ params, body }) => { db.update("accounts", params[0], { name: text(body.name, 60).trim() || "Account" }); app.emit({ type: "accounts" }); return {}; });
-r.on("DELETE", "/api/accounts/:id", ({ params }) => {
-  const a = app.accounts().find((x) => x.id === params[0]);
-  if (!a?.home) throw new Refused("The first account of each kind belongs to the tool itself and stays.");
-  db.run("DELETE FROM accounts WHERE id=?", a.id);
-  db.run("UPDATE topics SET account_id=NULL, model=NULL, effort=NULL WHERE account_id=?", a.id);
-  for (const role of ["tutor", "planner", "librarian", "builder"]) if (JSON.parse(db.setting(`choice.${role}`) ?? "{}").accountId === a.id) db.run("DELETE FROM settings WHERE key=?", `choice.${role}`);
-  // Only a sign-in the app itself made, inside its own folder.
-  if (a.home.startsWith(join(DATA_DIR, "accounts"))) rmSync(a.home, { recursive: true, force: true });
-  known.delete(a.id);
-  app.emit({ type: "accounts" });
-  return {};
-});
-r.on("PUT", "/api/choice/:role", ({ params, body }) => {
-  const role = params[0] as Role;
-  if (!["tutor", "planner", "librarian", "builder"].includes(role)) throw new Refused("Unknown role.");
-  if (body.choice === null) db.run("DELETE FROM settings WHERE key=?", `choice.${role}`);
-  else db.setSetting(`choice.${role}`, JSON.stringify(choiceOf(body.choice)));
-  app.emit({ type: "accounts" });
-  return {};
 });
 
 // Workshop
@@ -370,7 +280,7 @@ const server = createServer(async (req, res) => {
     if (path.startsWith("/api/")) {
       const hit = r.find(req.method ?? "GET", path);
       if (!hit) return json(res, 404, { error: "There is nothing here." });
-      const raw = req.method === "GET" ? Buffer.alloc(0) : await readBody(req, 120_000_000);
+      const raw = req.method === "GET" ? Buffer.alloc(0) : await readBody(req, 500_000_000);
       const body = (req.headers["content-type"] ?? "").includes("json") && raw.length ? JSON.parse(raw.toString("utf8")) : {};
       const out = await hit.run({ params: hit.params, query: url.searchParams, body, raw, req, res });
       if (out !== HANDLED && !res.headersSent) json(res, 200, out ?? {});
@@ -385,6 +295,9 @@ const server = createServer(async (req, res) => {
       return void res.end(toolPage(a.body));
     }
     const headers = { "content-security-policy": CSP, "referrer-policy": "strict-origin-when-cross-origin" };
+    // What the PDF reader needs for old fonts and scanned pages.
+    const pdfjs = /^\/pdfjs\/((?:wasm|cmaps|standard_fonts|iccs)\/[\w.+-]+)$/.exec(path);
+    if (pdfjs && sendFile({ req, res }, join(ROOT, "node_modules", "pdfjs-dist"), pdfjs[1], { "cache-control": "public, max-age=86400" })) return;
     if (path !== "/" && sendFile({ req, res }, join(ROOT, "dist"), decodeURIComponent(path.slice(1)), { ...headers, "cache-control": path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache" })) return;
     if (extname(path)) return json(res, 404, { error: "There is nothing here." });
     const page = join(ROOT, "dist", "index.html");
@@ -421,5 +334,5 @@ server.on("error", (e: NodeJS.ErrnoException) => {
 });
 server.listen(PORT, "127.0.0.1", () => {
   if (!process.env.ELENCHUS_LAUNCHED || PREVIEW) console.log(`Elenchus listens at http://127.0.0.1:${PORT}`);
-  if (!PREVIEW) for (const a of app.accounts()) void refresh(a.id);
+  if (!PREVIEW) for (const a of app.accounts()) void app.roster.refresh(a.id);
 });

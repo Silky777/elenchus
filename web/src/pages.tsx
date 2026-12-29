@@ -1,69 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { TodayTools } from "./additions.tsx";
-import { addFile, get, post, put, SOURCES } from "./api.ts";
-import { Bar, Dot } from "./app.tsx";
-import { Editor, type EditorHandle } from "./editor/editor.tsx";
-import { Icon, Logo } from "./icons.tsx";
+import { addressesIn, pointsAt } from "../../shared/book.ts";
+import { addFile, del, get, patch, post } from "./api.ts";
+import { Chosen, FileButton, handed, useDrop, useFiles } from "./books.tsx";
+import { Editor } from "./editor/editor.tsx";
+import { Icon } from "./icons.tsx";
 import { describe } from "./pane.tsx";
-import { attempt, go, toast, useStore } from "./store.ts";
+import { attempt, go, toast, useKept, useLocal, useStore } from "./store.ts";
 import type { Choice, Source } from "./types.ts";
-import { act, ago, inDays, ModelPicker, modeName, openSource, plural, Select, sourceIcon } from "./ui.tsx";
+import { ago, IconButton, ModelPicker, openSource, Select, sourceIcon, Until } from "./ui.tsx";
 import { plainLine } from "../../shared/markup.ts";
 
 const Sheet = ({ children }: { children: ReactNode }) => <div className="pagewrap"><div className="sheet">{children}</div></div>;
-
-/** Something half written stays when another page is opened in between. */
-function useKept<T>(key: string, start: T): [T, (v: T) => void] {
-  const [v, setV] = useState<T>(() => { try { return { ...start, ...JSON.parse(sessionStorage.getItem(key) ?? "{}") }; } catch { return start; } });
-  return [v, (next) => { setV(next); sessionStorage.setItem(key, JSON.stringify(next)); }];
-}
-
-// ── Today ─────────────────────────────────────────────────────────────────
-
-export function Today() {
-  const app = useStore((s) => s.app)!, [kept, keep] = useKept("start", { text: "" }), box = useRef<EditorHandle>(null);
-  const topics = app.topics.filter((t) => t.state !== "archived"), due = topics.filter((t) => t.due && t.mode !== "assessment" && t.mode !== "diagnostic");
-  const going = topics.filter((t) => !due.includes(t)).slice(0, 6), cards = app.cards.due + app.cards.fresh;
-  const review = async (id: number, open: boolean) => { if (open || await act(id, { type: "start", mode: "review" })) go(`/topic/${id}`); };
-  const begin = () => { if (!kept.text.trim()) { box.current?.focus(); return; } sessionStorage.setItem("new", JSON.stringify({ about: kept.text, name: null })); keep({ text: "" }); go("/new"); };
-  return (
-    <Sheet>
-      <NoAccount />
-      <section>
-        <h1>{topics.length ? "What do you want to understand?" : "Learn something by working it out"}</h1>
-        {!topics.length && <p className="lead">Name anything: a proof, a language, a chord progression, a paper. It can take an evening or two years. You get a plan down to the single steps, and a tutor who asks instead of telling. What you have shown comes back for review days and weeks later, until it stays.</p>}
-        <div className="start">
-          <Editor handle={box} autoFocus={innerWidth > 800} quick value={kept.text} onChange={(text) => keep({ text })} onSend={begin} rows={topics.length ? 1 : 3} label="What you want to learn" placeholder={"A topic, a skill or a question.\nThe more you say about what it is for, the better the plan fits."} />
-          <button className="send" title={app.prefs.enter === "send" ? "Go on (Enter)" : "Go on (Ctrl+Enter)"} aria-label="Go on" onClick={begin}><Icon name="chevron" /></button>
-        </div>
-      </section>
-      {(due.length > 0 || cards > 0) && <section><h2>Due today</h2><div className="list">{due.map((t) => (
-        <div className="item2" key={t.id}><span className="grow"><span className="t">{t.title}</span><span className="small amber">{plural(t.due, "skill")} to recall</span></span>
-          <button className="btn" onClick={() => go(`/topic/${t.id}`)}>Open</button><button className="btn go" disabled={t.busy} onClick={() => void review(t.id, t.mode === "review")}>{t.mode === "review" ? "Go on" : "Review"}</button></div>
-      ))}{cards > 0 && <div className="item2"><span className="grow"><span className="t">Memory cards</span><span className="small faint">{[app.cards.due && `${app.cards.due} due`, app.cards.fresh && `${app.cards.fresh} new`].filter(Boolean).join(", ")}</span></span><button className={`btn ${due.length ? "" : "go"}`} onClick={() => go("/cards")}>Go over them</button></div>}</div></section>}
-      {going.length > 0 && <section><h2>Go on</h2><div className="list">{going.map((t) => (
-        <button className="item2" key={t.id} onClick={() => go(`/topic/${t.id}`)}><Dot topic={t} /><span className="grow"><span className="t">{t.title}</span>
-          <span className="small faint">{[t.plan.state !== "none" && !t.plan.ok ? (t.plan.state === "asking" ? "The planner has questions for you" : t.plan.busy ? "The plan is being made" : t.plan.state === "ready" ? "The plan is ready to look at" : "The plan isn't finished") : t.busy ? "The tutor is working" : t.waiting ? "A question is waiting for you" : t.mode ? modeName(t.mode, t.checkpoint) : "", t.plan.ok ? t.place : "", t.skills && (t.plan.ok || t.plan.state === "none") ? `${t.atTarget} of ${plural(t.skills, "skill")} at your goal` : "", t.nextDue ? `next review ${inDays(t.nextDue)}` : ""].filter(Boolean).join(" · ") || "Not started"}</span></span>
-          {t.skills > 0 && <Bar part={t.progress} />}<span className="small faint" style={{ width: 52, textAlign: "right" }}>{ago(t.touchedAt)}</span></button>
-      ))}</div></section>}
-      <TodayTools />
-      {app.workshop.ideas > 0 && <section><button className="item2" onClick={() => go("/workshop")}><span className="dim"><Icon name="spark" /></span><span className="dim">{plural(app.workshop.ideas, "idea")} for improving this app {app.workshop.ideas === 1 ? "is" : "are"} waiting for your decision</span></button></section>}
-    </Sheet>
-  );
-}
-
-/** Without a signed-in account nothing works, so this comes first. */
-function NoAccount() {
-  const app = useStore((s) => s.app)!;
-  const mine = app.accounts.find((a) => a.id === app.choices.tutor.accountId);
-  if (!mine || mine.signedIn !== false || mine.busy) return null;
-  const others = app.accounts.filter((a) => a.signedIn);
-  return (
-    <div className="problem limit"><div><b>{mine.installed ? `${mine.name} isn't signed in` : `${mine.name} isn't installed`}</b><div className="dim small">The tutor runs on one of your own accounts.{others.length ? " Choose one that is ready." : ""}</div></div>
-      <div className="row wrap">{others.map((a) => <button key={a.id} className="btn sm" onClick={() => void attempt(() => put("/api/choice/tutor", { choice: { accountId: a.id, model: "", effort: "" } }))}><Logo provider={a.provider} />Use {a.name}</button>)}
-        {mine.installed && <button className="btn sm" onClick={() => void attempt(() => post(`/api/accounts/${mine.id}/signin`))}>Sign in to {mine.name}</button>}<button className="btn sm plain" onClick={() => go("/settings")}>Settings</button></div></div>
-  );
-}
 
 // ── New topic ─────────────────────────────────────────────────────────────
 
@@ -75,47 +22,61 @@ export function nameOf(about: string, name: string | null = null): { title: stri
   const short = line.slice(0, 80), at = Math.max(short.lastIndexOf(" "), 40);
   return { title: `${short.slice(0, at).replace(/[\s,;:.]+$/, "")}…`, goal: all };
 }
-const EMPTY = { about: "", name: null as string | null, background: "", target: "4", links: "", begin: "plan", hoursWeek: "" };
+const EMPTY = { about: "", name: null as string | null, background: "", target: "5", links: "", begin: "plan", hoursWeek: "", until: "" };
+const ASK: Record<string, string> = { little: "One round with the most important questions.", needed: "Up to two rounds. It asks only what would change the plan.", thorough: "Up to five rounds, with small tasks that show where you stand. You can stop at any time and have the plan made." };
 
 export function NewTopic() {
-  const app = useStore((s) => s.app)!, asked = useStore((s) => new URLSearchParams(s.route.split("?")[1]).get("title"));
-  const [form, setForm] = useKept("new", EMPTY), [files, setFiles] = useState<File[]>([]), [choice, setChoice] = useState<Choice | null>(null), [busy, setBusy] = useState(false);
+  const app = useStore((s) => s.app)!, route = useStore((s) => s.route), query = new URLSearchParams(route.split("?")[1]), asked = query.get("title"), book = Number(query.get("book")) || 0;
+  const [form, setForm] = useKept("new", EMPTY), [files, setFiles] = useState(handed.files), [given, setGiven] = useState<{ id: number; title: string } | null>(null), [choice, setChoice] = useState<Choice | null>(null), [busy, setBusy] = useState(""), [asking, setAsking] = useLocal("asking", "thorough");
   const now = useRef(form);
   now.current = form;
-  const put1 = (more: Partial<typeof form>) => setForm({ ...now.current, ...more });
+  const put1 = (more: Partial<typeof form>) => setForm({ ...now.current, ...more }), attach = (list: File[]) => { handed.files = list; setFiles(list); };
+  const { over, on } = useDrop((list) => attach([...handed.files, ...list]));
   useEffect(() => { if (asked) put1({ about: asked, name: null }); }, [asked]);
-  const { title, goal } = nameOf(form.about, form.name), links = form.links.split(/\s+/).filter(Boolean);
+  useEffect(() => { if (book) void get("/api/sources").then((all: Source[]) => { const s = all.find((x) => x.id === book); if (s) { setGiven({ id: s.id, title: s.title }); put1({ about: "", name: null }); } }, () => {}); }, [book]);
+
+  // "Teach me this textbook": the book gives the topic its name, and the plan goes through all of it.
+  const inside = addressesIn(form.about), links = [...new Set([...inside.links, ...form.links.split(/\s+/).filter(Boolean)])], material = !!given || files.length > 0 || links.length > 0;
+  const at = pointsAt(inside.rest, material), whole = material && (!!at || !inside.rest), missing = !material && (at === "it" || (query.has("book") && !inside.rest)), named = nameOf(inside.rest, form.name);
+  const title = form.name?.trim() || (whole ? given?.title ?? files[0]?.name.replace(/\.[^.]+$/, "") ?? links[0] : missing ? "" : named.title), goal = whole ? inside.rest : named.goal;
   const start = async () => {
     if (!title || busy) return;
-    setBusy(true);
+    setBusy("Preparing");
     await attempt(async () => {
-      const hold = files.length > 0 || links.length > 0;
-      const r = await post("/api/topics", { title, goal, background: form.background, target: Number(form.target), hoursWeek: form.hoursWeek, plan: form.begin === "plan", choice, hold });
-      const failed: string[] = [];
-      for (const url of links) await post(`/api/topics/${r.id}/sources`, { url }).catch((e: Error) => failed.push(`${url}: ${e.message}`));
-      for (const f of files) await addFile(r.id, f).catch((e: Error) => failed.push(`${f.name}: ${e.message}`));
+      const r = await post("/api/topics", { title, goal, background: form.background, target: Number(form.target), hoursWeek: form.hoursWeek, until: form.until, asking, plan: form.begin === "plan", choice, hold: material });
+      const got: { id: number; title: string }[] = [], failed: string[] = [];
+      const add = async (name: string, work: () => Promise<{ id: number; title: string }>) => { setBusy(`Reading ${name}`); await work().then((s) => got.push(s), (e: Error) => failed.push(`${name}: ${e.message}`)); };
+      if (given) await add(given.title, () => post(`/api/topics/${r.id}/sources`, { from: given.id }));
+      for (const f of files) await add(f.name, () => addFile(r.id, f));
+      for (const url of links) await add(url, () => post(`/api/topics/${r.id}/sources`, { url }));
       if (failed.length) toast(`Couldn't be added. ${failed.join(" ")}`, true);
-      if (hold) await (form.begin === "plan" ? post(`/api/topics/${r.id}/plan`, {}) : post(`/api/topics/${r.id}/act`, { type: "go" }));
+      if (whole && !got.length) { await del(`/api/topics/${r.id}`); return; }
+      if (whole && !form.name?.trim()) await patch(`/api/topics/${r.id}`, { title: got.length > 1 ? `${got[0].title} and ${got.length - 1} more` : got[0].title });
+      if (form.begin === "plan" && whole) await post(`/api/topics/${r.id}/plan/books`, { books: got.map((s) => s.id) });
+      else if (material) await (form.begin === "plan" ? post(`/api/topics/${r.id}/plan`, {}) : post(`/api/topics/${r.id}/act`, { type: "go" }));
       sessionStorage.removeItem("new");
+      handed.files = [];
       go(`/topic/${r.id}`);
     });
-    setBusy(false);
+    setBusy("");
   };
   return (
     <Sheet>
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 20 }}>
-        <h1>Learn something new</h1>
-        <div className="field"><span>What do you want to learn, and what do you want to be able to do with it?</span><Editor field autoFocus rows={5} value={form.about} onChange={(about) => put1({ about })} onSend={() => void start()} label="What you want to learn" placeholder={"Read and write proofs in real analysis\n\nI want to follow a first graduate course, and I keep getting stuck where a proof needs an idea."} /></div>
-        {(title || form.name !== null) && <label className="field"><span>Name of the topic</span><input className="input" value={form.name ?? title} placeholder={title} onChange={(e) => put1({ name: e.target.value })} /></label>}
-        <div className="field"><span>What do you already know that is close to it? (optional)</span><Editor field rows={2} value={form.background} onChange={(background) => put1({ background })} onSend={() => void start()} label="What you already know" /></div>
-        <div className="field"><span>How deep?</span><div className="row wrap"><Select label="Depth" value={form.target} options={[["4", "Do it on my own"], ["5", "Teach it to others"]]} onChange={(target) => put1({ target })} /><span className="small faint">{form.target === "5" ? "Every skill also needs an edge case and an explanation from memory." : "Every skill needs three answers without help, one of them from memory."}</span></div></div>
-        <div className="field"><span>How do you want to begin?</span><div className="row wrap"><Select label="Beginning" value={form.begin} options={[["plan", "With a learning plan"], ["quick", "Right away"]]} onChange={(begin) => put1({ begin })} />{form.begin === "plan" && <label className="row"><input className="input" style={{ width: 56, padding: "4px 8px" }} inputMode="decimal" value={form.hoursWeek} onChange={(e) => put1({ hoursWeek: e.target.value })} aria-label="Hours a week" /><span className="small dim">hours a week (optional)</span></label>}</div>
-          <span className="small faint">{form.begin === "plan" ? "A planner works out the whole way to your goal, from a few skills to several hundred, each with its steps. You look it over before you start." : "For something small. The tutor asks a few questions and sketches a short map."}</span></div>
-        <div className="field"><span>Do you have material you want to work through? (optional)</span>
+      <div className={`drops ${over ? "drop" : ""}`} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 20 }} {...on}>
+        <h1>{given ? `Learn “${given.title}”` : "Learn something new"}</h1>
+        <div className="field"><span>{given ? "What do you want from it? (optional)" : "What do you want to learn, and what do you want to be able to do with it?"}</span><Editor field autoFocus rows={given ? 3 : 5} value={form.about} onChange={(about) => put1({ about })} onSend={() => void start()} label="What you want to learn" placeholder={given ? "All of it, and be able to explain it to someone else. Or say which parts matter most to you, and what for." : "Read and write proofs in real analysis\n\nI want to follow a first graduate course, and I keep getting stuck where a proof needs an idea."} /></div>
+        <div className="field">{missing || (at === "more" && !material) ? <span className="amber">Which one? Add the file or a link to it. If you don't have it yet, write its title above instead, and the planner asks you for it.</span> : <span>Do you have books or other material for it? (optional)</span>}
           <div className="row" style={{ alignItems: "flex-start" }}><textarea className="input grows" rows={1} value={form.links} onChange={(e) => put1({ links: e.target.value })} placeholder="Links to pages, PDFs, papers or videos, one on each line" aria-label="Links to material" />
-            <label className="btn" style={{ cursor: "pointer" }}><Icon name="doc" />Files<input type="file" accept={SOURCES} multiple hidden onChange={(e) => { setFiles([...files, ...(e.target.files ?? [])]); e.target.value = ""; }} /></label></div>
-          {files.length > 0 && <div className="chips">{files.map((f, i) => <button key={i} className="chip" title="Remove" onClick={() => setFiles(files.filter((_, k) => k !== i))}><span>{f.name}</span><Icon name="close" size={11} /></button>)}</div>}</div>
-        <div className="row"><button className="btn go" disabled={busy || !title} onClick={() => void start()}>{busy ? "Preparing" : "Start"}</button><span className="gap" /><span className="small faint">Tutor</span><ModelPicker right up choice={choice ?? app.choices.tutor} onPick={setChoice} /></div>
+            <FileButton className={`btn ${missing ? "go" : ""}`} onFiles={(l) => attach([...files, ...l])}><Icon name="book" />Books and files</FileButton></div>
+          {given && <div className="chips"><button type="button" className="chip" title="Take it out" onClick={() => { setGiven(null); go("/new"); }}><Icon name="book" size={12} /><span>{given.title}</span><Icon name="close" size={11} /></button></div>}<Chosen files={files} onChange={attach} />
+          <span className="small faint">EPUB, PDF, Word, web pages and text. You can also drop them anywhere on this page. Add a textbook and write “Teach me this textbook”, and the plan follows it chapter by chapter.</span></div>
+        {(title || form.name !== null) && <label className="field"><span>Name of the topic</span><input className="input" value={form.name ?? (whole && !given ? "" : title)} placeholder={whole && !given ? "The title of the book" : title} onChange={(e) => put1({ name: e.target.value })} /></label>}
+        <div className="field"><span>What do you already know that is close to it? (optional)</span><Editor field rows={2} value={form.background} onChange={(background) => put1({ background })} onSend={() => void start()} label="What you already know" /></div>
+        <div className="field"><span>How deep?</span><div className="row wrap"><Select label="Depth" value={form.target} options={[["5", "Teach it to others"], ["4", "Do it on my own"]]} onChange={(target) => put1({ target })} /><span className="small faint" style={{ flex: "1 1 260px" }}>{form.target === "5" ? "You really know what you can teach. Every skill takes an edge case and an explanation from memory, to someone who doesn't know it yet." : "Every skill takes three answers without help, one of them from memory."}</span></div></div>
+        <div className="field"><span>How do you want to begin?</span><div className="row wrap"><Select label="Beginning" value={form.begin} options={[["plan", "With a learning plan"], ["quick", "Right away"]]} onChange={(begin) => put1({ begin })} />{form.begin === "plan" && <label className="row"><input className="input" style={{ width: 56, padding: "4px 8px" }} inputMode="decimal" value={form.hoursWeek} onChange={(e) => put1({ hoursWeek: e.target.value })} aria-label="Hours a week" /><span className="small dim">hours a week (optional)</span></label>}{form.begin === "plan" && <Until value={form.until} onChange={(until) => put1({ until })} />}</div>
+          <span className="small faint">{form.begin === "plan" ? whole ? "A planner goes through all chapters and works out the way, each skill with its steps. You look it over before you start." : "A planner works out the whole way to your goal, from a few skills to several hundred, each with its steps. You look it over before you start." : "For something small. The tutor asks a few questions and sketches a short map."}</span></div>
+        {form.begin === "plan" && <div className="field"><span>How much may the planner ask you first?</span><div className="row wrap"><Select label="How much the planner asks" value={asking} options={[["little", "A little"], ["needed", "What it needs"], ["thorough", "A lot"]]} onChange={setAsking} /><span className="small faint" style={{ flex: "1 1 260px" }}>{ASK[asking]}</span></div></div>}
+        <div className="row wrap"><button className="btn go" disabled={!!busy || !title} onClick={() => void start()}>Start</button>{busy && <span className="small purple cut">{busy}</span>}<span className="gap" /><span className="small faint">Tutor</span><ModelPicker right up choice={choice ?? app.choices.tutor} now={app.auto.tutor} onPick={setChoice} /></div>
       </div>
     </Sheet>
   );
@@ -129,9 +90,23 @@ export function LibraryPage() {
   const shown = list?.filter((s) => `${s.title} ${s.byline} ${s.topic} ${s.url}`.toLowerCase().includes(find.toLowerCase())) ?? [];
   return (
     <Sheet>
-      <section><h1>Library</h1><p className="lead">Everything you read from, sorted by topic. Add and find material in a topic's own library.</p>{!!list?.length && <input className="input" value={find} onChange={(e) => setFind(e.target.value)} placeholder="Filter by title, author or topic" aria-label="Filter" />}</section>
-      {[...Map.groupBy(shown, (s) => s.topic_id)].map(([id, items]) => <section key={id}><h2>{items[0].topic}</h2><div className="list">{items.map((s) => <button className="item2" key={s.id} onClick={() => openSource(id, s.id)}><span className="dim"><Icon name={sourceIcon(s.kind)} /></span><span className="grow"><span className="t">{s.title}</span><span className="small faint">{describe(s)}</span></span><span className="small faint">{ago(s.created_at)}</span></button>)}</div></section>)}
+      <section><h1>Library</h1><p className="lead">Everything you read from, sorted by topic. Books keep your place, your marks and your notes.</p><Add />{!!list?.length && <input className="input" value={find} onChange={(e) => setFind(e.target.value)} placeholder="Filter by title, author or topic" aria-label="Filter" />}</section>
+      {[...Map.groupBy(shown, (s) => s.topic_id)].map(([id, items]) => <section key={id}><h2>{items[0].topic}</h2><div className="list">{items.map((s) => <div className="row" key={s.id}><button className="item2" onClick={() => openSource(id, s.id)}><span className="dim"><Icon name={sourceIcon(s.kind)} /></span><span className="grow"><span className="t">{s.title}</span><span className="small faint">{describe(s)}</span></span><span className="small faint">{ago(s.created_at)}</span></button>{s.kind !== "video" && <IconButton name="teach" label="Learn all of it, as a topic of its own" onClick={() => go(`/new?book=${s.id}`)} />}</div>)}</div></section>)}
       {list && !shown.length && <p className="dim">{list.length ? "Nothing matches." : "No sources yet."}</p>}
     </Sheet>
+  );
+}
+
+/** Books and files go into the library of one topic, where its tutor can use them. */
+function Add() {
+  const app = useStore((s) => s.app)!, last = useStore((s) => s.last), topics = app.topics.filter((t) => t.state !== "archived"), [to, setTo] = useState(0);
+  const id = to || (topics.some((t) => t.id === last) ? last : topics[0]?.id ?? 0), { busy, add } = useFiles(id), [over, setOver] = useState(false);
+  if (!id) return null;
+  const take = async (files: File[]) => { const r = await add(files); if (r) toast(`“${r.title}” is in the library.`, false, { name: "Open", run: () => openSource(id, r.id) }); };
+  return (
+    <div className={`card dropzone ${over ? "drop" : ""}`} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={(e) => { e.preventDefault(); setOver(false); void take([...e.dataTransfer.files]); }}>
+      <Icon name="book" /><div className="body2"><div className="row wrap"><FileButton disabled={!!busy} onFiles={(l) => void take(l)}>{busy || "Add books and files"}</FileButton>
+        {topics.length > 1 && <label className="row"><span className="small dim">to</span><select className="input" style={{ width: "auto", maxWidth: 260, padding: "3px 8px" }} value={id} onChange={(e) => setTo(Number(e.target.value))}>{topics.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}</select></label>}
+        <span className="small faint">EPUB, PDF, Word, web pages or text. You can also drop them here.</span></div></div></div>
   );
 }

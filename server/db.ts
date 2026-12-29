@@ -123,6 +123,33 @@ const MIGRATIONS = [
     body TEXT NOT NULL, settings TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'on', kept TEXT NOT NULL DEFAULT '', problem TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
   CREATE TABLE addition_history(id INTEGER PRIMARY KEY, addition_id INTEGER NOT NULL REFERENCES additions ON DELETE CASCADE, name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL, settings TEXT NOT NULL, created_at TEXT NOT NULL);
   `,
+  // Several chats in a topic (a session without one belongs to the lessons), books in parts, marks in what is read, books the tutor asks for,
+  // what a skill builds on, a date to be done by, and how each model did its work.
+  `
+  CREATE TABLE chats(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'talk',
+    state TEXT NOT NULL DEFAULT 'open', focus_skill INTEGER, draft TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, touched_at TEXT NOT NULL);
+  CREATE INDEX chats_topic ON chats(topic_id, state);
+  ALTER TABLE sessions ADD COLUMN chat_id INTEGER;
+  CREATE INDEX sessions_topic ON sessions(topic_id, state);
+  ALTER TABLE units ADD COLUMN demand INTEGER NOT NULL DEFAULT 2;
+  ALTER TABLE units ADD COLUMN reading TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE topics ADD COLUMN until TEXT;
+  CREATE TABLE skill_needs(skill_id INTEGER NOT NULL REFERENCES skills ON DELETE CASCADE, needs_id INTEGER NOT NULL REFERENCES skills ON DELETE CASCADE, PRIMARY KEY(skill_id, needs_id)) WITHOUT ROWID;
+  CREATE INDEX skill_needs_back ON skill_needs(needs_id);
+  CREATE TABLE parts(source_id INTEGER NOT NULL REFERENCES sources ON DELETE CASCADE, position INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', html TEXT NOT NULL, PRIMARY KEY(source_id, position)) WITHOUT ROWID;
+  CREATE TABLE marks(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics ON DELETE CASCADE, source_id INTEGER NOT NULL REFERENCES sources ON DELETE CASCADE,
+    anchor TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT -1, quote TEXT NOT NULL, colour TEXT NOT NULL DEFAULT 'yellow', note TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT 'learner', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  CREATE INDEX marks_source ON marks(source_id, id);
+  CREATE TABLE wants(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics ON DELETE CASCADE, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', edition TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'open', source_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  CREATE INDEX wants_topic ON wants(topic_id, state);
+  CREATE TABLE runs(id INTEGER PRIMARY KEY, role TEXT NOT NULL, topic_id INTEGER, account_id TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT '', power INTEGER NOT NULL DEFAULT 0, why TEXT NOT NULL DEFAULT '',
+    seconds REAL, ok INTEGER, reason TEXT NOT NULL DEFAULT '', refused INTEGER NOT NULL DEFAULT 0, question_id INTEGER, overturned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+  CREATE INDEX runs_model ON runs(account_id, model, id);
+  CREATE INDEX runs_question ON runs(question_id);
+  `,
+  // What a unit teaches of a book that the plan follows: [{source, section, title}].
+  "ALTER TABLE units ADD COLUMN covers TEXT NOT NULL DEFAULT '[]'",
 ];
 
 export type Row = Record<string, any>;

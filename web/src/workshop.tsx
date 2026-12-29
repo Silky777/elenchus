@@ -61,8 +61,8 @@ function Idea({ p, w }: { p: Proposal; w: WorkshopView }) {
     const tab = open("about:blank", "_blank"), r = await run("preview", "Starting the preview");
     if (r?.url && tab) tab.location.href = r.url; else tab?.close();
   };
-  const [state, tone] = STATES[p.state], trying = w.trying?.id === p.id, builder = useStore((s) => s.app)!.choices.builder;
-  const picker = <ModelPicker choice={builder} onPick={(c) => void attempt(() => put("/api/choice/builder", { choice: c }))} />;
+  const [state, tone] = STATES[p.state], trying = w.trying?.id === p.id, { choices, auto } = useStore((s) => s.app)!;
+  const picker = <ModelPicker files choice={choices.builder} now={auto.builder} onPick={(c) => void attempt(() => put("/api/choice/builder", { choice: c }))} />;
   return (
     <div>
       <button className="btn sm plain back" onClick={() => go("/workshop")}><Icon name="back" size={14} />Workshop</button>

@@ -27,7 +27,7 @@ beforeEach(async () => {
   app = new Stage(new Db(":memory:"));
   tutor = new Tutor(app);
   planner = new Planner(app, tutor);
-  id = tutor.create({ title: "Probability", goal: "bet well" });
+  id = tutor.create({ title: "Probability", goal: "bet well", target: 4 });
   saveMap(app.db, id, [{ title: "Basics", later: false, skills: [{ title: "Count outcomes", description: "" }, { title: "Judge independence", description: "" }] }] as Parameters<typeof saveMap>[2]);
   app.db.run("UPDATE sessions SET mode='learn', state='closed'"); // as if the diagnostic lay behind
   await act({ type: "start", mode: "learn" }, ask(0));

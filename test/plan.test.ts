@@ -23,7 +23,7 @@ beforeEach(() => {
   app = new Stage(new Db(":memory:"));
   tutor = new Tutor(app);
   planner = new Planner(app, tutor);
-  id = tutor.create({ title: "Counterpoint", goal: "write a fugue", plan: true, hoursWeek: 5 });
+  id = tutor.create({ title: "Counterpoint", goal: "write a fugue", plan: true, hoursWeek: 5, target: 4 });
 });
 
 const outline = (stages: number, units: number, hours = 4 * stages * units) => ({
@@ -96,6 +96,55 @@ test("skills that nobody could see or that hide too much are sent back", () => {
 });
 
 // ── Making it ─────────────────────────────────────────────────────────────
+
+test("whoever wants to be asked thoroughly is asked in rounds, until they say it is enough", async () => {
+  const asks = (n: number, more: object = {}): Script => async ({ use }) => { await use("ask_learner", { questions: Array.from({ length: n }, (_, i) => ({ question: `What about part ${i + 1}?`, kind: "text", ...more })) }); };
+  app.scripts.push(async ({ use, text }) => {
+    assert.match(text, /asked thoroughly[\s\S]*up to 8 questions at once, and you have 5 rounds left/);
+    assert.match(await use("ask_learner", { questions: [{ question: "Which of these?", kind: "many", options: ["One"] }] }), /REFUSED.*nothing to pick from/);
+    await asks(8)({ use, text, say: () => {} });
+  });
+  planner.start(id, { asking: "thorough" });
+  await settled();
+  assert.deepEqual([view().planner.questions.length, view().planner.questions[0].kind, view().planner.round], [8, "text", 1]);
+  app.scripts.push(async (o) => { assert.match(o.text, /4 rounds left/); assert.match(o.text, /What about part 1\?\n  Bach/); await asks(2)(o); });
+  planner.answer(id, ["Bach"]);
+  await settled();
+  app.scripts.push(async ({ text, use }) => {
+    assert.match(text, /said that this is enough/);
+    assert.match(await use("ask_learner", { questions: [{ question: "Just one more?", kind: "text" }] }), /REFUSED.*asked enough/);
+    await use("set_outline", outline(1, 1));
+  }, writes, holds);
+  planner.answer(id, [], "enough");
+  await settled();
+  assert.equal(topic().plan_state, "ready");
+});
+
+test("whoever wants more questions than were foreseen gets another round", async () => {
+  app.scripts.push(async ({ use, text }) => { assert.match(text, /up to 4 questions at once, and you have 1 round left/); await use("ask_learner", { questions: [{ question: "Do you read music?", options: ["Yes", "No"] }] }); });
+  planner.start(id, { asking: "little" });
+  await settled();
+  app.scripts.push(async ({ use, text }) => { assert.match(text, /want you to ask more[\s\S]*1 round left/); await use("ask_learner", { questions: [{ question: "Where do you compose?", kind: "text" }] }); });
+  planner.answer(id, ["Yes"], "more");
+  await settled();
+  assert.equal(view().plan.state, "asking");
+  assert.equal(view().planner.round, 2);
+});
+
+test("a planner whose account gives out is followed by another one, and what is written stays", async () => {
+  app.sign("claude", [{ id: "claude-opus-5-6" }]);
+  app.sign("codex", [{ id: "gpt-6.2-sol" }]);
+  app.scripts.push(outlines(outline(1, 6)), async (o) => { const [u] = [...o.text.matchAll(/^- unit (\d+) "([^"]+)"/gm)]; await o.use("write_unit", { unit: Number(u[1]), skills: skills(u[2]) }); app.fail = { kind: "limit", message: "You've hit your limit" }; }, async (o) => {
+    assert.match(o.text, /# What the learner wants to learn: Counterpoint/, "the next one starts from the brief");
+    await writes(o);
+  }, writes, holds);
+  planner.start(id);
+  await settled();
+  assert.equal(view().planner.problem, "");
+  assert.equal(topic().plan_state, "ready");
+  assert.equal(new Set(app.chosen.map((c) => c.accountId)).size, 2);
+  assert.equal(app.db.get("SELECT count(*) n FROM units WHERE state='later'")!.n, 0);
+});
 
 test("the planner asks, outlines, writes every unit and checks; then the learner agrees", async () => {
   app.scripts.push(async ({ use, text }) => {

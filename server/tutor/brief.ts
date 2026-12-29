@@ -1,9 +1,12 @@
 import type { Db, Row } from "../db.ts";
 import { isDue, LEVELS } from "../../shared/rules.ts";
 import { prefsOf } from "../prefs.ts";
-import { noteTitle } from "../../shared/markup.ts";
-import { planText, unitNow, unitText } from "./plan.ts";
-import { openQuestion, readiness, skillsOf, stagesOf, unitsOf } from "./state.ts";
+import { linksIn, noteTitle } from "../../shared/markup.ts";
+import { SLIPS } from "../../shared/cards.ts";
+import { learnerLines } from "../about.ts";
+import { booksText } from "../sources/books.ts";
+import { factsOf, planText, unitNow, unitText } from "./plan.ts";
+import { below, chatsOf, needsOf, openQuestion, openQuestions, readiness, skillsOf, stagesOf, unitsOf } from "./state.ts";
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s);
 /** Our own tags must not be opened or closed by someone's text. */
@@ -44,14 +47,17 @@ export function brief(db: Db, topic: Row, session: Row, now = new Date()): strin
   const part = (title: string, body: string) => (body ? `\n## ${title}\n${body}\n` : "");
   const list = (rows: string[]) => rows.map((r) => `- ${r}`).join("\n");
 
-  const profile = db.all("SELECT text FROM profile ORDER BY id DESC LIMIT 25").reverse().map((p) => p.text as string);
+  const profile = learnerLines(db).map(inert), facts = factsOf(topic), marks = db.all("SELECT m.quote, m.note, s.id source, s.title FROM marks m JOIN sources s ON s.id=m.source_id WHERE m.topic_id=? AND m.by='learner' ORDER BY m.id DESC LIMIT 6", topic.id).reverse();
+  const slipping = db.all("SELECT front, lapses FROM cards WHERE topic_id=? AND state='active' AND lapses>=? ORDER BY lapses DESC LIMIT 5", topic.id, SLIPS);
   const wrong = db.all("SELECT m.*, s.title skill FROM misconceptions m LEFT JOIN skills s ON s.id=m.skill_id WHERE m.topic_id=? AND m.state='open' ORDER BY m.id DESC LIMIT 15", topic.id).reverse();
   const past = db.all("SELECT mode, handoff, started_at FROM sessions WHERE topic_id=? AND state='closed' AND handoff<>'' ORDER BY id DESC LIMIT 3", topic.id).reverse();
   const sources = db.all("SELECT id, kind, title, words, outline FROM sources WHERE topic_id=? AND state='ready' ORDER BY id LIMIT 30", topic.id);
+  const books = (facts.books ?? []).flatMap((id) => { const s = sources.find((x) => x.id === id); return s ? [`source ${id} "${inert(s.title)}"`] : []; });
   const notes = db.all("SELECT title, text, quote FROM notes WHERE topic_id=? AND text<>'' ORDER BY updated_at DESC LIMIT 6", topic.id).reverse();
 
   // A new conversation in a running session, or the first one after a break, starts from the words themselves.
-  const talk = db.all("SELECT role, text, data FROM messages WHERE topic_id=? AND role IN ('learner','tutor') ORDER BY id DESC LIMIT 16", topic.id).reverse();
+  const chat = (session.chat_id ?? 0) as number;
+  const talk = db.all("SELECT role, text, data FROM messages WHERE topic_id=? AND session_id IN (SELECT id FROM sessions WHERE topic_id=? AND chat_id IS ?) AND role IN ('learner','tutor') ORDER BY id DESC LIMIT 16", topic.id, topic.id, chat || null).reverse();
   const lines = talk.map((m) => {
     const data = JSON.parse(m.data);
     const asked = m.role === "tutor" && data.questionId ? db.get("SELECT prompt FROM questions WHERE id=?", data.questionId)?.prompt : "";
@@ -65,26 +71,46 @@ export function brief(db: Db, topic: Row, session: Row, now = new Date()): strin
 
   return `<app>
 # Topic: ${topic.title}
-${topic.goal ? `Goal in the learner's words: ${topic.goal}\n` : ""}${topic.background ? `What they bring: ${topic.background}\n` : ""}Target level: ${topic.target} (${LEVELS[topic.target]})
+${chatText(db, topic, chat)}${topic.goal ? `Goal in the learner's words: ${topic.goal}\n` : ""}${topic.background ? `What they bring: ${topic.background}\n` : ""}Target level: ${topic.target} (${LEVELS[topic.target]})
 Today: ${day(now.toISOString())}. Stage: ${session.mode}.${session.minutes ? ` The learner has ${session.minutes} minutes for this session.` : ""}
-${part(topic.plan_state === "none" ? "Skill map" : "Learning plan", skillLines(db, topic, now))}${session.mode === "diagnostic" ? part("Every skill that is written out, to place your questions", everySkill(db, topic)) : ""}${readiness(db, topic).ready ? "\nEverything is at target and held. The learner can start the final assessment in the app.\n" : ""}${
+${books.length ? `The plan follows ${books.join(" and ")}: they want to learn it as a whole. See "Following a book" in your instructions.\n` : ""}${part(topic.plan_state === "none" ? "Skill map" : "Learning plan", skillLines(db, topic, now))}${session.mode === "diagnostic" ? part("Every skill that is written out, to place your questions", everySkill(db, topic)) : ""}${readiness(db, topic).ready ? "\nEverything is at target and held. The learner can start the final assessment in the app.\n" : ""}${
     part("Open misconceptions", list(wrong.map((m) => `#${m.id}${m.skill ? ` (${m.skill})` : ""}: ${m.belief}`)))}${
     part("About this learner", list(profile))}${
+    part("What they said before the plan was made", list((facts.answers ?? []).filter((a) => a.answer !== "(no answer)").slice(0, 24).map((a) => `${inert(clip(a.question, 160))} ${inert(clip(a.answer, 300))}`)))}${
     part("How they want to be taught (follow it as far as your rules allow)", [prefsOf(db).manner, topic.manner && `In this topic: ${topic.manner}`].filter(Boolean).map((m) => inert(m as string)).join("\n\n"))}${
-    part("Library", list(library))}${
+    part("Library", list(library))}${part("Books you or the planner asked for", booksText(db, topic.id))}${
+    part("What they marked lately while reading", list(marks.map((m) => `source ${m.source} "${inert(m.title)}": "${clip(inert(m.quote.replace(/\s+/g, " ")), 200)}"${m.note ? `, with the note: ${clip(inert(m.note), 200)}` : ""}`)))}${
+    part("Memory cards that keep slipping (help them find a reason, a picture or a story for these)", list(slipping.map((c) => `${clip(inert(c.front), 120)} (forgotten ${c.lapses} times)`)))}${
     part("The learner's own notes", list(notes.map((n) => { const title = noteTitle({ title: n.title, text: n.text, quote: n.quote }); return `${n.title ? `[[${inert(title)}]] ` : ""}${clip(inert(n.text.replace(/\s+/g, " ")), 260)}`; })))}${
     part("Handoffs from earlier sessions", past.map((h) => `${day(h.started_at)} (${h.mode}): ${h.handoff}`).join("\n\n"))}${
     part("The conversation so far (latest part)", lines.join("\n\n"))}
 </app>`;
 }
 
+/** Which chat this is, and what goes on in the others. */
+function chatText(db: Db, topic: Row, chat: number): string {
+  const all = chatsOf(db, topic.id), here = all.find((c) => c.id === chat), others = all.filter((c) => c.id !== chat && c.title).sort((a, b) => b.touched_at.localeCompare(a.touched_at)).slice(0, 5);
+  const waiting = openQuestions(db, topic.id).filter((q) => q.chat !== chat);
+  const title = (c: number) => (c ? `the chat "${inert(all.find((x) => x.id === c)?.title || "without a name")}"` : "the lessons");
+  return [
+    here?.kind === "teach" ? `This chat is a teaching chat${here.title ? `, "${inert(here.title)}"` : ""}: the learner teaches and you are the pupil. See "Teaching chat" in your instructions.` : here ? `This is a side chat${here.title ? `, "${inert(here.title)}"` : ""}, next to the lessons. The learner leads here. See "Side chat" in your instructions.` : "",
+    waiting.length ? `Questions still open elsewhere. Don't answer or give them away here: ${waiting.map((q) => `in ${title(q.chat)}: "${clip(inert(q.prompt.replace(/\s+/g, " ")), 300)}"`).join("; ")}` : "",
+    others.length ? `Other chats of this topic: ${others.map((c) => `"${inert(c.title)}" (${day(c.touched_at)})`).join(", ")}. search_conversations finds what was said in them.` : "",
+  ].filter(Boolean).map((l) => `${l}\n`).join("");
+}
+
 /** What happened just now, as the tutor should read it. Built from the database, so it stays true when a turn is repeated. */
 export function turnText(db: Db, topic: Row, session: Row, act: Row): string {
-  const q = act.questionId ? db.get("SELECT * FROM questions WHERE id=?", act.questionId) : openQuestion(db, topic.id);
+  const chat = (session.chat_id ?? 0) as number, teaching = chat ? db.get("SELECT kind FROM chats WHERE id=?", chat)?.kind === "teach" : false;
+  const q = act.questionId ? db.get("SELECT * FROM questions WHERE id=?", act.questionId) : openQuestion(db, topic.id, chat);
   const said = act.messageId ? db.get("SELECT text, data FROM messages WHERE id=?", act.messageId) : undefined;
   const words = said?.text ? `\n<learner>\n${inert(said.text)}\n</learner>` : "";
   const pictures = said ? (JSON.parse(said.data).images?.length ?? 0) : 0;
-  const images = pictures ? `\n${pictures} image${pictures > 1 ? "s" : ""} attached to it.` : "";
+  const files = said ? ((JSON.parse(said.data).files ?? []) as { id: number; title: string }[]) : [];
+  const images = (pictures ? `\n${pictures} image${pictures > 1 ? "s" : ""} attached to it.` : "") + (files.length ? `\nThey attached ${files.map((f) => `source ${f.id} "${inert(f.title)}"`).join(", ")}. Read what you need of it with read_source.` : "");
+  const linked = said ? linksIn(said.text).map((l) => l.target) : [];
+  const sources = linked.length ? db.all("SELECT id, title FROM sources WHERE topic_id=? AND state='ready'", topic.id).filter((s) => linked.some((l) => l.toLowerCase() === s.title.trim().toLowerCase()) && !files.some((f) => f.id === s.id)) : [];
+  const links = sources.length ? `\nIn their words, ${sources.map((s) => `[[${inert(s.title)}]] is source ${s.id}`).join(", ")}.` : "";
   const named = (ids: number[]) => ids.map((id) => `skill ${id} "${db.get("SELECT title FROM skills WHERE id=?", id)?.title}"`).join(", ");
   const about = q ? `question ${q.id} (${named(JSON.parse(q.skills))}; ${q.kind})` : "";
   const About = cap(about);
@@ -95,11 +121,13 @@ export function turnText(db: Db, topic: Row, session: Row, act: Row): string {
 
   switch (act.type) {
     case "answer":
-      if (q?.state === "answered") return app(`Answer to ${about}.${images}
+      if (q?.state === "answered") return app(`Answer to ${about}.${images}${links}
 It counts as ${q.purpose}. ${q.aided ? "It came after help." : "No help before it."} ${q.opened_book ? "A source was open meanwhile." : "From memory."}${q.confidence ? ` The learner says: ${q.confidence}.` : ""}
-Grade it, react, ask the next question.${tail}`) + words;
+Grade it, react, ${teaching ? "and ask on as the pupil" : chat ? "and go on where the learner wants to" : "ask the next question"}.${tail}`) + words;
       if (q?.state === "graded") return app(`You already graded this answer to ${about}, but your reply was lost. React to it and ask the next question.${tail}`) + words;
-      return app(`The learner writes without an open question.${images} Respond, then ask your next question.${tail}`) + words;
+      if (teaching) return app(`The learner teaches you.${images}${links} Answer as the pupil you play, with ask_question, so that what they explain next can count. Its kind is teach_back, or edge_case when you bring a case that doesn't seem to fit.${tail}`) + words;
+      if (chat) return app(`The learner writes in their side chat.${images}${links} Respond to what they want. Ask a question with ask_question where thinking about it would serve them better than your answer; you don't have to end with one.${tail}`) + words;
+      return app(`The learner writes without an open question.${images}${links} Respond, then ask your next question.${tail}`) + words;
     case "stuck":
       if (session.mode === "assessment") return app(`The learner doesn't know the answer to ${about}. It is recorded. Go on without a comment.${tail}`);
       return app(`The learner is stuck on ${about}, and it was recorded as a miss. Don't give the answer. Ask a smaller question that gets them moving.${tail}`);
@@ -111,7 +139,8 @@ Grade it, react, ask the next question.${tail}`) + words;
       return app(`The learner skips the diagnostic: they are new to this. ${skillsOf(db, topic.id).length ? "" : "Set the skill map. "}Call finish_diagnostic with every skill at 0 or 1, and begin with the first skill.`);
     case "read": {
       const r = db.get("SELECT * FROM readings WHERE id=?", act.readingId)!;
-      return app(`The learner has finished the reading you assigned: ${source(r.source_id)}${r.anchor ? `, section ${r.anchor} "${inert(r.heading)}"` : ""}. Its purpose was: ${r.purpose}\nAsk about it. The source is closed now.${tail}`);
+      const marked = db.all("SELECT quote, note FROM marks WHERE source_id=? AND by='learner' AND updated_at>=? ORDER BY id LIMIT 12", r.source_id, r.created_at).map((m) => `\n- "${clip(inert(m.quote.replace(/\s+/g, " ")), 240)}"${m.note ? `: ${clip(inert(m.note), 300)}` : ""}`).join("");
+      return app(`The learner has finished the reading you assigned: ${source(r.source_id)}${r.anchor ? `, section ${r.anchor} "${inert(r.heading)}"` : ""}. Its purpose was: ${r.purpose}${marked ? `\nWhile reading they marked:${marked}` : ""}\nAsk about it. The source is closed now.${tail}`);
     }
     case "quiz": return app(`The learner wants to be questioned about ${source(act.sourceId)}${act.anchor ? `, section ${act.anchor}` : ""}. ${about ? `${About} is withdrawn. ` : ""}Read it with read_source, then ask one question that shows whether they understood its reasoning.${tail}`);
     case "discuss": return app(`The learner marked this passage in ${source(act.sourceId)} and wants to talk about it. Don't just explain it. Ask what they make of it, starting where it is hard.${tail}`) + `\n<source>\n${inert(clip(act.quote ?? "", 3000))}\n</source>` + words;
@@ -133,6 +162,10 @@ Their answer is in the first block, their objection in the second. Judge the ans
     case "map": return app(`The learner changed the skill map. It is now:\n${skillLines(db, topic, new Date())}\n${q?.state === "open" ? `${About} is still open: ask it again if it still fits. ` : ""}Go on from there.${tail}`);
     case "finish": return app(`The learner is stopping for today.${words ? " Below is what they wrote down from memory." : " They didn't write a summary."} Close the session.`) + words;
     default: // begin or go on
+      if (chat && q?.state !== "open") {
+        const s = skillsOf(db, topic.id).find((x) => x.id === topic.focus_skill);
+        return app(teaching ? `The learner opened a teaching chat${s ? ` about skill ${s.id} "${s.title}"` : ""}. Greet them in one sentence as the pupil you play, someone with a definite background and one typical wrong idea about this, and ask for an explanation with ask_question (kind teach_back).` : `The learner opened a side chat${s ? `; the skill they were at is ${s.id} "${s.title}"` : ""}. Ask in one sentence what they would like to look at.`);
+      }
       if (session.mode === "diagnostic" && topic.plan_state !== "none" && !db.get("SELECT 1 FROM questions WHERE session_id=?", session.id))
         return app(`The learner has agreed to the learning plan, and now the diagnostic begins. Find out where in the plan to start. Ask your first question somewhere in the first third, then jump forwards after a good answer and backwards after a weak one. Questions that need several skills tell you more. Don't describe the plan: they have just read it.${tail}`);
       if (!skillsOf(db, topic.id).length) return app("This is a new topic. Set the skill map, say in a sentence or two what you plan, and ask your first diagnostic question.");
@@ -155,12 +188,14 @@ function clock(session: Row, now = new Date()): string {
 }
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** Due skills, longest overdue first. A long project can have many, and one session takes only so many. */
+/** Due skills. Those that need other due ones come first, because one answer then does for several; then the longest overdue. A long project can have many, and one session takes only so many. */
 export function dueLines(db: Db, topic: Row, now = new Date()): string {
-  const due = skillsOf(db, topic.id).filter((s) => isDue({ dueAt: s.due_at }, now)).sort((a, b) => a.due_at.localeCompare(b.due_at));
+  const all = skillsOf(db, topic.id).filter((s) => isDue({ dueAt: s.due_at }, now)), needs = all.length ? needsOf(db, topic.id) : new Map<number, number[]>(), ids = new Set(all.map((s) => s.id as number));
+  const covers = new Map(all.map((s) => [s.id as number, [...below(needs, s.id, 3).keys()].filter((id) => ids.has(id))]));
+  const due = all.sort((a, b) => covers.get(b.id)!.length - covers.get(a.id)!.length || a.due_at.localeCompare(b.due_at));
   const lines = due.slice(0, 10).map((s) => {
     const last = db.get("SELECT q.prompt, c.created_at FROM checks c JOIN questions q ON q.id=c.question_id WHERE c.skill_id=? ORDER BY c.id DESC LIMIT 1", s.id);
-    return `- skill ${s.id} "${s.title}", level ${s.level}${last ? `; last asked ${day(last.created_at)}: "${clip(inert(last.prompt.replace(/\s+/g, " ")), 140)}"` : ""}`;
+    return `- skill ${s.id} "${s.title}", level ${s.level}${covers.get(s.id)!.length ? `, builds on ${covers.get(s.id)!.slice(0, 4).join(", ")}, also due` : ""}${last ? `; last asked ${day(last.created_at)}: "${clip(inert(last.prompt.replace(/\s+/g, " ")), 140)}"` : ""}`;
   });
   if (due.length > 10) lines.push(`- and ${due.length - 10} more after these. A question that needs two or three due skills together saves time: list them all in it.`);
   return lines.join("\n");

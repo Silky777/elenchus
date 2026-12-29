@@ -55,12 +55,15 @@ export function excerptOf(n: { title?: string | null; text: string; quote?: stri
   return lines.join(" ").slice(0, 160);
 }
 
+/** {{gap}}, {{c1::gap}} or {{c1::gap::hint}} */
+const GAP = /\{\{(?:c(\d+)::)?((?:(?!\}\}|::).)+)(?:::((?:(?!\}\}).)*))?\}\}/g;
 export interface CardText { front: string; back: string }
 /**
  * Cards written inside a note, as Obsidian's spaced repetition plugin reads them:
  *   front :: back      one line
  *   front ::: back     one line, asked in both directions
  *   front, a line with only "?", back      each side may take several lines
+ *   text with {{a gap}} in it     one card for each gap; {{c1::gap::hint}} as in Anki, where equal numbers go together
  */
 export function cardsIn(text: string): CardText[] {
   const open = openText(text).split("\n"), lines = text.split("\n"), out: CardText[] = [], seen = new Set<string>();
@@ -71,7 +74,18 @@ export function cardsIn(text: string): CardText[] {
   const bare = (s: string) => s.replace(/^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\s*(?:>\s*)+/, "");
   open.forEach((line, i) => {
     const mark = /\s(:::?)\s/.exec(line);
-    if (mark) {
+    // A formula has braces of its own, but a gap can hold a formula.
+    const clear = line.replace(/\$[^$]+\$/g, (m) => " ".repeat(m.length)), gaps = [...clear.matchAll(GAP)].map((m, n) => {
+      const from = m.index + (m[1] ? m[1].length + 5 : 2);
+      return { key: m[1] ?? `#${n}`, from: m.index, to: m.index + m[0].length, inside: lines[i].slice(from, from + m[2].length).trim(), hint: m[3]?.trim() };
+    });
+    if (gaps.length) {
+      for (const key of new Set(gaps.map((g) => g.key))) {
+        let front = "", at = 0;
+        for (const g of gaps) { front += lines[i].slice(at, g.from) + (g.key === key ? `**[${g.hint || "…"}]**` : g.inside); at = g.to; }
+        add(bare(front + lines[i].slice(at)), gaps.filter((g) => g.key === key).map((g) => g.inside).join(", "));
+      }
+    } else if (mark) {
       const front = bare(lines[i].slice(0, mark.index)), back = lines[i].slice(mark.index + mark[0].length);
       add(front, back);
       if (mark[1] === ":::") add(back, front);

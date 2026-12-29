@@ -6,13 +6,17 @@ import { gfm, gfmHtml } from "micromark-extension-gfm";
 import { math } from "micromark-extension-math";
 import type { CompileData, HtmlExtension } from "micromark-util-types";
 import type { Extracted, Passage, Section } from "./extract.ts";
+import { docxToHtml, openEpub, within, Zip } from "./zip.ts";
 
 const DROP = "script,style,noscript,iframe,object,embed,form,button,input,select,textarea,link,meta,svg use,.mw-editsection,.navbox,.noprint,.mw-jump-link,.sistersitebox,.metadata,.ambox,.hatnote.navigation-not-searchable,.ltx_page_footer,.ltx_page_header,.ltx_role_affiliations";
 const BLOCKS = new Set(["P", "LI", "DD", "DT", "BLOCKQUOTE", "PRE", "TD", "TH", "FIGCAPTION", "CAPTION"]);
 const escape = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 const squeeze = (s: string) => s.replace(/\s+/g, " ").trim();
 
-function fromHtml(html: string, url: string): Extracted {
+const KEPT = new Set(["alt", "title", "colspan", "rowspan", "data-tex", "data-block", "id", "width", "height", "start", "lang", "dir"]);
+
+/** `all`: a file of the learner's own, which is taken whole. */
+function fromHtml(html: string, url: string, all = false): Extracted {
   let { document } = parseHTML(html) as any;
   if (!document.documentElement || !document.body) ({ document } = parseHTML(`<html><head></head><body>${html}</body></html>`) as any);
   const heading = squeeze(document.querySelector("h1")?.textContent ?? "") || squeeze(document.title ?? "");
@@ -20,7 +24,7 @@ function fromHtml(html: string, url: string): Extracted {
   for (const e of [...document.querySelectorAll(DROP)]) e.remove();
 
   // Wikipedia and arXiv are already clean, and Readability would cut parts of them.
-  const whole = document.querySelector("#mw-content-text .mw-parser-output") ?? document.querySelector("article.ltx_document") ?? (/\bwikipedia\.org\/api\/rest/.test(url) ? document.body : null);
+  const whole = document.querySelector("#mw-content-text .mw-parser-output") ?? document.querySelector("article.ltx_document") ?? (all || /\bwikipedia\.org\/api\/rest/.test(url) ? document.body : null);
   const paper = !!document.querySelector("article.ltx_document");
   if (paper) for (const e of [...document.querySelectorAll(".ltx_title_document .ltx_note,.ltx_authors,.ltx_note_mark,.ltx_tag_note,.ltx_note_type")]) e.remove();
   let title = heading, byline = "", body = "";
@@ -45,7 +49,7 @@ function fromHtml(html: string, url: string): Extracted {
         try { const u = new URL(a.value, url); if (["http:", "https:"].includes(u.protocol) || (n === "src" && /^data:image\/(png|jpeg|gif|webp)/i.test(a.value))) to = u.href; } catch {}
         if (n === "href" && a.value.startsWith("#")) to = a.value;
         if (to) e.setAttribute(n, to); else e.removeAttribute(n);
-      } else if (!["alt", "title", "colspan", "rowspan", "data-tex", "data-block", "id", "width", "height", "start", "lang", "dir"].includes(n) && !(n === "class" && /^(language-|lang-|highlight)/.test(a.value))) e.removeAttribute(a.name);
+      } else if (!KEPT.has(n) && !(n === "class" && /^(language-|lang-|highlight)/.test(a.value))) e.removeAttribute(a.name);
     }
     if (e.tagName === "IMG" && !e.getAttribute("src")) e.remove();
   }
@@ -76,38 +80,92 @@ function mathToTex(document: any) {
 }
 const unwrap = (s: string) => s.trim().replace(/^\{\\displaystyle([\s\S]*)\}$/, "$1").trim();
 
-/** Numbers the sections and cuts the text into passages that can be searched and cited. */
-function finish(title: string, byline: string, page: any, root: any): Extracted {
-  const sections: Section[] = [{ anchor: "s0", heading: "Start", depth: 1 }];
-  const passages: Passage[] = [];
-  let at = sections[0], pile = "", words = 0;
-  const flush = () => { const t = pile.trim(); pile = ""; if (t.length > 1) passages.push({ anchor: at.anchor, heading: at.heading, text: t }); };
-  const add = (t: string) => {
+/** Numbers the sections and cuts the text into passages that can be searched and cited. A book hands in one part after the other. */
+class Cutter {
+  sections: Section[] = [];
+  passages: Passage[] = [];
+  words = 0;
+  #pile = "";
+  #at: Section = { anchor: "s0", heading: "Start", depth: 1 };
+  #flush() { const t = this.#pile.trim(); this.#pile = ""; if (t.length > 1) this.passages.push({ anchor: this.#at.anchor, heading: this.#at.heading, text: t }); }
+  #add(t: string) {
     if (!t) return;
-    words += t.split(/\s+/).length;
-    for (const part of t.length > 1800 ? t.match(/[\s\S]{1,1500}(?:[.!?]\s|\s|$)/g) ?? [t] : [t]) { if (pile.length + part.length > 1400) flush(); pile += (pile ? "\n" : "") + part; }
-  };
-  const walk = (node: any) => {
-    for (const e of [...node.childNodes]) {
-      if (e.nodeType === 3) { if (squeeze(e.textContent).length > 1) add(squeeze(e.textContent)); continue; }
-      if (e.nodeType !== 1) continue;
-      const h = /^H([1-6])$/.exec(e.tagName);
-      if (h) {
-        const text = squeeze(e.textContent);
-        if (!text) continue;
-        flush();
-        at = { anchor: `s${sections.length}`, heading: text.slice(0, 160), depth: Number(h[1]) };
-        sections.push(at);
-        e.setAttribute("data-section", at.anchor);
-      } else if (e.tagName === "PRE") add(e.textContent.trim());
-      else if (BLOCKS.has(e.tagName) && !e.querySelector("p,li,pre,blockquote,h1,h2,h3,h4,h5,h6")) add(squeeze(e.textContent));
-      else if (e.querySelector?.("p,li,pre,blockquote,h1,h2,h3,h4,h5,h6,table,dl,div,section")) walk(e);
-      else add(squeeze(e.textContent));
+    this.words += t.split(/\s+/).length;
+    for (const part of t.length > 1800 ? t.match(/[\s\S]{1,1500}(?:[.!?]\s|\s|$)/g) ?? [t] : [t]) { if (this.#pile.length + part.length > 1400) this.#flush(); this.#pile += (this.#pile ? "\n" : "") + part; }
+  }
+  part(root: any, o: { heading: string; depth: number; part?: number }) {
+    this.#at = { anchor: `s${this.sections.length}`, ...o };
+    this.sections.push(this.#at);
+    const opening = this.#at, from = this.passages.length;
+    let named = false;
+    const walk = (node: any) => {
+      for (const e of [...node.childNodes]) {
+        if (e.nodeType === 3) { if (squeeze(e.textContent).length > 1) this.#add(squeeze(e.textContent)); continue; }
+        if (e.nodeType !== 1) continue;
+        const h = /^H([1-6])$/.exec(e.tagName);
+        if (h) {
+          const text = squeeze(e.textContent);
+          if (!text) continue;
+          this.#flush();
+          // The heading that a chapter begins with is its name.
+          if (o.part !== undefined && !named && this.#at === opening && this.passages.length === from) { named = true; if (!o.heading) opening.heading = text.slice(0, 160); e.setAttribute("data-section", opening.anchor); continue; }
+          this.#at = { anchor: `s${this.sections.length}`, heading: text.slice(0, 160), depth: Number(h[1]) + (o.part !== undefined ? o.depth - 1 : 0), ...(o.part !== undefined ? { part: o.part } : {}) };
+          this.sections.push(this.#at);
+          e.setAttribute("data-section", this.#at.anchor);
+        } else if (e.tagName === "PRE") this.#add(e.textContent.trim());
+        else if (BLOCKS.has(e.tagName) && !e.querySelector("p,li,pre,blockquote,h1,h2,h3,h4,h5,h6")) this.#add(squeeze(e.textContent));
+        else if (e.querySelector?.("p,li,pre,blockquote,h1,h2,h3,h4,h5,h6,table,dl,div,section")) walk(e);
+        else this.#add(squeeze(e.textContent));
+      }
+    };
+    walk(root);
+    this.#flush();
+    if (o.part !== undefined && !named) (root.firstElementChild ?? root).setAttribute("data-section", opening.anchor);
+    return opening;
+  }
+}
+function finish(title: string, byline: string, _page: any, root: any): Extracted {
+  const c = new Cutter();
+  c.part(root, { heading: "Start", depth: 1 });
+  return { title: title.slice(0, 200), byline, html: root.innerHTML, sections: c.sections.length > 1 && !c.passages.some((p) => p.anchor === "s0") ? c.sections.slice(1) : c.sections, passages: c.passages, words: c.words };
+}
+
+function fromEpub(data: Uint8Array): Extracted {
+  const zip = new Zip(Buffer.from(data)), book = openEpub(zip), at = new Map(book.chapters.map((c, i) => [c.path, i])), c = new Cutter(), parts: { title: string; html: string }[] = [];
+  for (const [i, chapter] of book.chapters.entries()) {
+    // XHTML closes empty elements by themselves, which HTML would leave open.
+    const xhtml = zip.text(chapter.path).replace(/<(a|abbr|b|blockquote|cite|code|dd|div|dt|em|figcaption|figure|h[1-6]|i|li|ol|p|pre|q|s|script|section|small|span|strong|style|sub|sup|table|tbody|td|th|title|tr|u|ul)\b([^>]*)\/>/gi, "<$1$2></$1>").replace(/^\s*<\?xml[^>]*>/, "");
+    const { document } = parseHTML(xhtml) as any;
+    if (!document.body) { parts.push({ title: chapter.name || `Part ${i + 1}`, html: "" }); continue; }
+    mathToTex(document);
+    // A cover is often a drawing around a picture.
+    for (const e of [...document.querySelectorAll("svg")]) { const inner = e.querySelector("image"), to = inner?.getAttribute("xlink:href") ?? inner?.getAttribute("href"); if (to) { const img = document.createElement("img"); img.setAttribute("src", to); e.replaceWith(img); } else e.remove(); }
+    for (const e of [...document.body.querySelectorAll(DROP)]) e.remove();
+    for (const e of document.body.querySelectorAll("*")) {
+      for (const a of [...e.attributes]) {
+        const n = a.name.toLowerCase(), v = a.value as string;
+        if (n === "href") {
+          e.removeAttribute(a.name);
+          if (/^https?:/i.test(v)) e.setAttribute("href", v);
+          else if (!/^[a-z]+:/i.test(v)) { const to = v.startsWith("#") ? i : at.get(within(chapter.path, v)); if (to !== undefined) { e.setAttribute("href", "#"); e.setAttribute("data-to", `${to}#${v.split("#")[1] ?? ""}`); } }
+        } else if (n === "src") {
+          e.removeAttribute(a.name);
+          const path = within(chapter.path, v);
+          if (!/^[a-z]+:/i.test(v) && zip.has(path)) e.setAttribute("data-in", path);
+        } else if (!KEPT.has(n)) e.removeAttribute(a.name);
+      }
+      if (e.tagName === "IMG" && !e.getAttribute("data-in")) e.remove();
     }
-  };
-  walk(root);
-  flush();
-  return { title: title.slice(0, 200), byline, html: root.innerHTML, sections: sections.length > 1 && !passages.some((p) => p.anchor === "s0") ? sections.slice(1) : sections, passages, words };
+    const opening = c.part(document.body, { heading: chapter.name, depth: chapter.depth, part: i });
+    if (!opening.heading) opening.heading = document.body.textContent.trim() ? squeeze(document.body.textContent).slice(0, 50) : i ? `Part ${i + 1}` : "Cover";
+    for (const p of c.passages) if (p.anchor === opening.anchor) p.heading = opening.heading;
+    parts.push({ title: opening.heading, html: document.body.innerHTML });
+  }
+  return { title: book.title.slice(0, 200), byline: book.byline, html: "", sections: c.sections, passages: c.passages, words: c.words, parts };
+}
+function fromDocx(data: Uint8Array): Extracted {
+  const page = (parseHTML(`<html><head></head><body><div id="root">${docxToHtml(new Zip(Buffer.from(data)))}</div></body></html>`) as any).document, root = page.querySelector("#root");
+  return finish(squeeze(root.querySelector("h1")?.textContent ?? ""), "", page, root);
 }
 
 async function fromPdf(data: Uint8Array): Promise<Extracted> {
@@ -126,11 +184,11 @@ async function fromPdf(data: Uint8Array): Promise<Extracted> {
   });
   // The outline gives pages the names of their chapters.
   try {
-    const walk = async (items: any[]) => {
+    const walk = async (items: any[], rank = 1) => {
       for (const o of items ?? []) {
         const dest = typeof o.dest === "string" ? await pdf.getDestination(o.dest) : o.dest;
-        if (dest?.[0]) { const n = await pdf.getPageIndex(dest[0]); const s = sections[n]; if (s && !s.heading.includes(":")) s.heading = `Page ${n + 1}: ${squeeze(String(o.title)).slice(0, 100)}`; }
-        await walk(o.items);
+        if (dest?.[0]) { const n = await pdf.getPageIndex(dest[0]); const s = sections[n]; if (s && !s.heading.includes(":")) { s.heading = `Page ${n + 1}: ${squeeze(String(o.title)).slice(0, 100)}`; s.rank = rank; } }
+        await walk(o.items, rank + 1);
       }
     };
     await walk(await pdf.getOutline());
@@ -176,7 +234,7 @@ function fromText(raw: string): Extracted {
 
 try {
   const job = workerData;
-  const value = job.kind === "html" ? fromHtml(job.html, job.url) : job.kind === "pdf" ? await fromPdf(job.data) : fromText(job.text);
+  const value = job.kind === "html" ? fromHtml(job.html, job.url, job.whole) : job.kind === "pdf" ? await fromPdf(job.data) : job.kind === "epub" ? fromEpub(job.data) : job.kind === "docx" ? fromDocx(job.data) : fromText(job.text);
   parentPort!.postMessage({ value });
 } catch (e) {
   parentPort!.postMessage({ error: e instanceof Error ? e.message : String(e) });

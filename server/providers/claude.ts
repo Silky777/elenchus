@@ -14,7 +14,7 @@ export function bridgeServer(o: AgentOptions) {
   };
 }
 
-const MEDIA: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+export const MEDIA: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
 export function startClaude(exe: string, o: AgentOptions): AgentProcess {
   const system = join(dataFolder("run"), `system-${o.tools.token.slice(0, 12)}.md`);

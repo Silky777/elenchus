@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import { del, get, patch, post } from "./api.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { del, get, patch, post, upload } from "./api.ts";
+import { FileButton } from "./books.tsx";
 import { Editor } from "./editor/editor.tsx";
 import { Icon } from "./icons.tsx";
 import { Markdown, Place } from "./markdown.tsx";
-import { attempt, go, toast, useStore } from "./store.ts";
+import { SpeakButton } from "./speech.tsx";
+import { attempt, go, toast, useLocal, useStore } from "./store.ts";
 import type { CardView } from "./types.ts";
-import { Dialog, IconButton, Item, inDays, plural, Popup, Select, Sure, wait } from "./ui.tsx";
+import { Dialog, IconButton, Item, inDays, plural, Popup, Select, Sure, Switch, wait } from "./ui.tsx";
 
 const RATINGS: [string, string, string][] = [["Forgotten", "red", "1"], ["Hard", "amber", "2"], ["Good", "mint", "3"], ["Easy", "blue", "4"]];
 
@@ -17,20 +19,47 @@ export function CardsPage() {
   return (
     <div className="pagewrap"><div className="sheet" style={{ gap: 20 }}>
       <div className="row wrap"><h1>Memory cards</h1>{topic && <button className="chip" title="All topics" onClick={() => go(`/cards${list ? "?list" : ""}`)}><span>{topic.title}</span><Icon name="close" size={11} /></button>}<span className="gap" /><Select label="What to show" value={list ? "list" : "round"} options={[["round", "Today"], ["list", "All cards"]]} onChange={to} />{target && <button className="btn sm" onClick={() => setMaking(true)}><Icon name="plus" size={13} />Card</button>}</div>
-      {list ? <All topicId={topicId} /> : <Round topicId={topicId} />}
+      {list && target && <Anki topicId={topicId} into={target} />}
+      {list ? <All key={app.cards.due + app.cards.fresh} topicId={topicId} /> : <Round topicId={topicId} />}
       {making && target && <CardDialog topicId={target} choose onClose={() => setMaking(false)} />}
     </div></div>
   );
 }
 
+/** Cards that exist elsewhere already. From Anki they keep when they come back. */
+function Anki({ topicId, into }: { topicId: number | null; into: number }) {
+  const [busy, setBusy] = useState(false), name = useStore((s) => s.app)!.topics.find((t) => t.id === into)?.title;
+  const take = async (files: File[]) => {
+    setBusy(true);
+    for (const f of files) await attempt(async () => { const r = await upload(`/api/topics/${into}/cards/import?name=${encodeURIComponent(f.name)}`, f); toast(`${plural(r.added, "card")} added to ${name}${r.same ? `, ${r.same} were there already` : ""}.`); });
+    setBusy(false);
+  };
+  return (
+    <div className="row wrap"><FileButton accept=".apkg,.colpkg,.txt,.csv,.tsv" disabled={busy} title={`Into ${name}. Cards from Anki keep their schedule. A list has one card on each line, front and back apart by a tab, a semicolon or a comma`} onFiles={(l) => void take(l)}>{busy ? "Reading" : "Bring in cards"}</FileButton>
+      <a className="btn sm" href={`/api/cards/export${topicId ? `?topic=${topicId}` : ""}`} title="A text file that Anki can import">Take them to Anki</a><span className="small faint">From an Anki deck or a list</span></div>
+  );
+}
+
 // ── Today's round ─────────────────────────────────────────────────────────
 
+type Match = "right" | "nearly" | "wrong" | null;
+const SUGGEST = { right: 3, nearly: 2, wrong: 1 }, SAID = { right: "That is what the back says.", nearly: "The main part is there, something is missing.", wrong: "The back says something else." };
 interface Queue { cards: CardView[]; covered: number }
 function Round({ topicId }: { topicId: number | null }) {
   const [queue, setQueue] = useState<Queue | null>(null), [shown, setShown] = useState(false), [busy, setBusy] = useState(false), [done, setDone] = useState({ n: 0, missed: 0 }), [edit, setEdit] = useState(false);
+  const [typing, setTyping] = useLocal("cards.type", "0"), [typed, setTyped] = useState(""), [hint, setHint] = useState<Match>(null), field = useRef<HTMLTextAreaElement>(null), at = useRef(0);
   const load = () => attempt(async () => { setQueue(await get(`/api/cards/round${topicId ? `?topic=${topicId}` : ""}`)); setShown(false); });
   useEffect(() => { setDone({ n: 0, missed: 0 }); void load(); }, [topicId]);
   const card = queue?.cards[0];
+  useEffect(() => { at.current = card?.id ?? 0; setTyped(""); setHint(null); }, [card?.id, done.n]);
+  useEffect(() => { if (typing === "1" && !shown) field.current?.focus(); }, [typing, shown, card?.id, done.n]);
+  /** The answer shows at once. How well it fits comes a moment later, and only as a suggestion. */
+  const turn = () => {
+    setShown(true);
+    field.current?.blur();
+    const id = card!.id;
+    if (typed.trim()) void post(`/api/cards/${id}/check`, { answer: typed }).then((r: { match: Match }) => { if (at.current === id) setHint(r.match); }, () => {});
+  };
   const rate = (rating: number) => {
     if (!card || !shown || busy) return;
     setBusy(true);
@@ -46,7 +75,7 @@ function Round({ topicId }: { topicId: number | null }) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (edit || e.ctrlKey || e.metaKey || e.altKey || (e.target as Element).closest?.("input, textarea, select, [contenteditable=true], .dialog")) return;
-      if ((e.key === " " || e.key === "Enter") && !(e.target as Element).closest?.("button")) { e.preventDefault(); if (shown) rate(3); else setShown(true); }
+      if ((e.key === " " || e.key === "Enter") && !(e.target as Element).closest?.("button")) { e.preventDefault(); if (shown) rate(hint ? SUGGEST[hint] : 3); else turn(); }
       else if (/^[1-4]$/.test(e.key) && shown) rate(Number(e.key));
       else if (e.key === "z" || e.key === "u") void undo();
     };
@@ -71,11 +100,13 @@ function Round({ topicId }: { topicId: number | null }) {
             <Item icon="stop" onClick={() => { close(); void attempt(async () => { await patch(`/api/cards/${card.id}`, { state: "paused" }); await load(); toast("Paused. You find it under all cards."); }); }}>Pause this card</Item>
             {done.n > 0 && <Item icon="undo" onClick={() => { close(); void undo(); }}>Take the last one back</Item>}
           </>}</Popup></div>
-        <div className="face"><Markdown text={card.front} /></div>
-        {shown ? <div className="face back"><Markdown text={card.back} /></div> : <button className="btn turn-it" autoFocus onClick={() => setShown(true)}>Show the answer <kbd>Space</kbd></button>}
-        {shown && <div className="rates">{RATINGS.map(([name, tone, k], i) => <button key={k} disabled={busy} className={tone} onClick={() => rate(i + 1)}><b>{name}</b><span>{wait(card.choices[i].days)}</span><kbd>{k}</kbd></button>)}</div>}
+        <div className="face"><Markdown text={card.front} /><SpeakButton text={card.front} /></div>
+        {typing === "1" && <div className="typed"><textarea ref={field} className="input grows" rows={1} value={typed} readOnly={shown} aria-label="Your answer" placeholder="Your answer" onChange={(e) => setTyped(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.stopPropagation(); if (!shown) turn(); } }} />{shown && hint && <span className={`small ${RATINGS[SUGGEST[hint] - 1][1]}`}>{SAID[hint]}</span>}</div>}
+        {shown ? <div className="face back"><Markdown text={card.back} /><SpeakButton text={card.back} /></div> : <button className="btn turn-it" autoFocus={typing !== "1"} onClick={turn}>Show the answer <kbd>{typing === "1" ? "Enter" : "Space"}</kbd></button>}
+        {shown && card.slips && <div className="small dim slips">Forgotten {card.lapses} times. A card that keeps slipping mostly asks for too much at once. Split it, tie it to something you know, or let the tutor work through it with you.</div>}
+        {shown && <div className="rates">{RATINGS.map(([name, tone, k], i) => <button key={k} disabled={busy} className={`${tone} ${hint && SUGGEST[hint] === i + 1 ? "hinted" : ""}`} onClick={() => rate(i + 1)}><b>{name}</b><span>{wait(card.choices[i].days)}</span><kbd>{k}</kbd></button>)}</div>}
       </div>
-      {covered}
+      <div className="row wrap small dim"><Switch on={typing === "1"} onChange={(on) => setTyping(on ? "1" : "0")}>Type the answers</Switch><span className="gap" />{covered}</div>
       {edit && <CardDialog topicId={card.topicId} card={card} onClose={() => { setEdit(false); void load(); }} />}
     </Place.Provider>
   );

@@ -1,11 +1,11 @@
 // Talks to the real command line tools with your real accounts. It uses a little of each plan.
-//   node test/live/providers.ts [claude] [codex] [antigravity]
+//   node test/live/providers.ts [claude] [codex] [antigravity] [omp]
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { dataFolder } from "../../server/config.ts";
 import { listModels, PROVIDERS, readUsage, signedIn, startAgent, wireModel, type Account, type ProviderId } from "../../server/providers/index.ts";
 
-const small: Record<ProviderId, [string, string]> = { claude: ["claude-haiku-5-5", "low"], codex: ["", "low"], antigravity: ["gemini-4-hydrogen", "low"] };
+const small: Record<ProviderId, [string, string]> = { claude: ["claude-haiku-5-5", "low"], codex: ["", "low"], antigravity: ["gemini-4-hydrogen", "low"], omp: ["anthropic/claude-haiku-5-5", "low"] };
 const token = randomUUID();
 const catalog = [{ name: "secret_number", description: "Returns the secret number for a colour.", inputSchema: { type: "object", properties: { colour: { type: "string" } }, required: ["colour"] } }];
 let calls = 0;

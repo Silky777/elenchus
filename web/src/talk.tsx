@@ -4,13 +4,16 @@ import { CardDialog } from "./cards.tsx";
 import { Editor } from "./editor/editor.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { Markdown, Place } from "./markdown.tsx";
-import { addOlder, attempt, go, toast, useLive, useStore } from "./store.ts";
+import { BookCard, FollowCard } from "./books.tsx";
+import { SpeakButton } from "./speech.tsx";
+import { AUTO } from "../../shared/pick.ts";
+import { addOlder, attempt, go, keyOf, toast, useLive, useStore } from "./store.ts";
 import type { MessageView, TopicView } from "./types.ts";
 import { accountLine, act, Dialog, KIND_WORDS, modeName, openSource, PickedBar, plural, showIn, useChoiceNames, usePicked, VERDICTS } from "./ui.tsx";
 
 /** The conversation of a topic, and what can happen next in it. */
 export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: string) => void }) {
-  const box = useRef<HTMLDivElement>(null), stick = useRef(true), top = useRef(0), height = useRef(0), live = useLive(t.id);
+  const box = useRef<HTMLDivElement>(null), stick = useRef(true), top = useRef(0), height = useRef(0), live = useLive(t.id, t.chat), side = t.chat > 0;
   const last = t.messages[t.messages.length - 1], place = useMemo(() => ({ topicId: t.id, depth: 0 }), [t.id]);
   const { picked, look, clear } = usePicked(box), [card, setCard] = useState<string | null>(null), [away, setAway] = useState(false);
   // New text keeps the end in view, unless the learner has scrolled up to read.
@@ -20,9 +23,9 @@ export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: str
   // Earlier messages come in above without moving what is on the screen.
   useLayoutEffect(() => { const b = box.current; if (b && height.current) { b.scrollTop += b.scrollHeight - height.current; height.current = 0; } }, [t.messages[0]?.id]);
   const older = () => attempt(async () => {
-    const r = await get(`/api/topics/${t.id}/older?before=${t.messages[0].id}`);
+    const r = await get(`/api/topics/${t.id}/older?chat=${t.chat}&before=${t.messages[0].id}`);
     height.current = box.current?.scrollHeight ?? 0;
-    addOlder(t.id, r.messages, r.more);
+    addOlder(t.id, t.chat, r.messages, r.more);
   });
   const down = () => { stick.current = true; box.current!.scrollTo({ top: box.current!.scrollHeight, behavior: "smooth" }); };
 
@@ -57,13 +60,13 @@ export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: str
           {t.messages.filter((m) => !covered || m.sessionId === t.session!.id).map((m) => {
             const first = m.sessionId !== session;
             session = m.sessionId;
-            const past = t.sessions.find((s) => s.id === m.sessionId), name = t.session?.id === m.sessionId ? modeName(t.session.mode, !!t.session.stageId) : past ? modeName(past.mode as string, !!past.stage_id) : "";
+            const past = side ? undefined : t.sessions.find((s) => s.id === m.sessionId), name = side ? "" : t.session?.id === m.sessionId ? modeName(t.session.mode, !!t.session.stageId) : past ? modeName(past.mode as string, !!past.stage_id) : "";
             const open = !!m.question && m.question.id === t.question?.id && m.question.state === "open";
             return [first && <div className="divider" key={`d${m.sessionId}`}>{name ? `${name}, ` : ""}{new Date(m.at).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</div>,
-              <Message key={m.id} m={m} topicId={t.id} last={m === last && !t.live.busy} open={open} mode={open ? t.session?.mode : undefined} waiting={m.data.cards?.length ? waiting : ""} free={free} />];
+              <Message key={m.id} m={m} topicId={t.id} chat={t.chat} last={m === last && !t.live.busy} open={open} mode={open ? t.session?.mode : undefined} waiting={m.data.cards?.length ? waiting : ""} free={free} />];
           })}
           {live.busy && <Working t={t} />}
-          {!live.busy && <Next t={t} />}
+          {!live.busy && !t.held && (side ? <Beside t={t} /> : <Next t={t} />)}
         </div>
       </div>
       {away && <button className="toend" title="Go to the end" aria-label="Go to the end" onClick={down}><Icon name="down" /></button>}
@@ -77,23 +80,23 @@ export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: str
   );
 }
 
-interface MessageProps { m: MessageView; topicId: number; last: boolean; open: boolean; mode?: string; waiting: string; free: boolean }
-const Message = memo(function Message({ m, topicId, last, open, mode, waiting, free }: MessageProps) {
+interface MessageProps { m: MessageView; topicId: number; chat: number; last: boolean; open: boolean; mode?: string; waiting: string; free: boolean }
+const Message = memo(function Message({ m, topicId, chat, last, open, mode, waiting, free }: MessageProps) {
   if (m.role === "app") return last ? null : <div className="divider">Interrupted: {REASONS[m.data.reason] ?? "a problem"}</div>;
-  if (m.role === "learner") return <Mine m={m} topicId={topicId} free={free} />;
+  if (m.role === "learner") return <Mine m={m} topicId={topicId} chat={chat} free={free} />;
   return (
     <div className="said" data-m={m.id}>
-      <TutorName provider={m.data.provider} account={m.data.account} model={m.data.model} />
+      <TutorName provider={m.data.provider} account={m.data.account} model={m.data.model} why={m.data.auto ? m.data.why : ""}><SpeakButton text={[m.text, m.question?.prompt].filter(Boolean).join("\n\n")} /></TutorName>
       <Steps steps={(m.data.steps ?? []).map((s: any) => ({ ...s, state: s.state === "failed" ? "failed" : "done" }))} />
       {m.text && <Markdown text={m.text} />}
-      {(m.data.cards ?? []).map((c: any, i: number) => <Card key={i} c={c} topicId={topicId} waiting={waiting.split(",").map(Number)} free={free} />)}
+      {(m.data.cards ?? []).map((c: any, i: number) => <Card key={i} c={c} topicId={topicId} chat={chat} waiting={waiting.split(",").map(Number)} free={free} />)}
       {m.question && <QuestionCard q={m.question} open={open} mode={mode} />}
     </div>
   );
 });
 
 const ACTS: Record<string, string> = { stuck: "I'm stuck", harder: "Harder, please", easier: "Easier, please", tell: "Just tell me" };
-function Mine({ m, topicId, free }: { m: MessageView; topicId: number; free: boolean }) {
+function Mine({ m, topicId, chat, free }: { m: MessageView; topicId: number; chat: number; free: boolean }) {
   const [contest, setContest] = useState(false);
   const acted = !["answer", "recall", "discuss", "contest"].includes(m.kind) && !(m.kind === "command" && m.text), code = m.question?.format === "code" && m.kind === "answer" && !m.text.includes("```");
   const graded = m.kind === "answer" && m.grades?.some((g) => g.verdict !== "stuck");
@@ -111,15 +114,16 @@ function Mine({ m, topicId, free }: { m: MessageView; topicId: number; free: boo
         {m.data.quote && <blockquote>{m.data.quote}<div className="faint">{m.data.source}</div></blockquote>}
         {code ? <div className="md"><pre><code>{m.text}</code></pre></div> : <Markdown text={m.text} />}
         {!!m.data.images?.length && <div className="shots">{m.data.images.map((f: string) => <a key={f} href={`/api/images/${f}`} target="_blank" rel="noreferrer"><img src={`/api/images/${f}`} alt="Picture from your answer" /></a>)}</div>}
+        {!!m.data.files?.length && <div className="chips" style={{ marginTop: 8 }}>{m.data.files.map((x: { id: number; title: string }) => <button key={x.id} className="chip" title="Open it in the reader" onClick={() => openSource(topicId, x.id)}><Icon name="clip" size={12} /><span>{x.title}</span></button>)}</div>}
       </div>
       {(!!m.grades?.length || m.data.confidence) && <div className="mine-foot">{foot}</div>}
-      {contest && <Contest m={m} topicId={topicId} onClose={() => setContest(false)} />}
+      {contest && <Contest m={m} topicId={topicId} chat={chat} onClose={() => setContest(false)} />}
     </div>
   );
 }
 
-function Contest({ m, topicId, onClose }: { m: MessageView; topicId: number; onClose: () => void }) {
-  const [text, setText] = useState(""), waits = useStore((s) => s.topics[topicId]?.question?.state === "open");
+function Contest({ m, topicId, chat, onClose }: { m: MessageView; topicId: number; chat: number; onClose: () => void }) {
+  const [text, setText] = useState(""), waits = useStore((s) => s.topics[keyOf(topicId, chat)]?.question?.state === "open");
   const send = async () => { if (text.trim() && await act(topicId, { type: "contest", questionId: m.question!.id, text })) onClose(); };
   return (
     <Dialog title="Contest the grade" onClose={onClose}>
@@ -132,17 +136,22 @@ function Contest({ m, topicId, onClose }: { m: MessageView; topicId: number; onC
   );
 }
 
-function TutorName({ provider, account, model }: { provider: "claude" | "codex" | "antigravity"; account: string; model: string }) {
-  const known = useStore((s) => s.app?.accounts)?.flatMap((a) => a.models)
+type Provider = Parameters<typeof Logo>[0]["provider"];
+/** `why`: what decided when the app chose the model itself. */
+function TutorName({ provider, account, model, why, children }: { provider: Provider; account: string; model: string; why?: string; children?: ReactNode }) {
+  const [told, tell] = useState(false), known = useStore((s) => s.app?.accounts)?.flatMap((a) => a.models)
     // Tools report the exact version or effort behind the name that was chosen.
     .filter((m) => model === m.id || model?.startsWith(`${m.id}-`)).sort((a, b) => b.id.length - a.id.length)[0]?.name;
-  return <div className="said-head"><Logo provider={provider} size={15} /><b>Tutor</b><span>{account}{model ? ` · ${known ?? model}` : ""}</span></div>;
+  return (
+    <div className="said-head"><Logo provider={provider} size={15} /><b>Tutor</b><span className="cut">{account}{model ? ` · ${known ?? model}` : ""}</span>
+      {why && <button className="whyb" title={`Chosen for you. ${why}`} aria-label="Why this model" aria-expanded={told} onClick={() => tell(!told)}><Icon name="spark" size={12} /></button>}{why && told && <span className="cut">{why}</span>}{children}</div>
+  );
 }
 
 const STEP_WORDS: Record<string, string> = {
   grade_answer: "Graded your answer", regrade: "Corrected a grade", record_telling: "Explains", misconception: "Noted a misconception", set_skill_map: "Worked on the map", finish_diagnostic: "Placed your skills", set_focus: "Changed the focus",
   search_library: "Searched your library", read_source: "Read a source", find_sources: "Looked for sources", add_source: "Added a source", remember_about_learner: "Remembered something about you", suggest_feature: "Suggested a change to the app", read_notes: "Read your notes",
-  write_unit: "Changed the unit", unit_note: "Wrote down how this unit went", note_for_planner: "Left a note for the planner", skill_history: "Looked at earlier answers", search_conversations: "Looked back at earlier sessions", look_at_plan: "Looked at the plan",
+  write_unit: "Changed the unit", unit_note: "Wrote down how this unit went", note_for_planner: "Left a note for the planner", skill_history: "Looked at earlier answers", search_conversations: "Looked back at earlier sessions", look_at_plan: "Looked at the plan", annotate: "Wrote in the margin",
 };
 function Steps({ steps }: { steps: { id: string; name: string; detail: string; state: string }[] }) {
   const shown = steps.filter((s) => STEP_WORDS[s.name] && !(s.state === "failed"));
@@ -151,7 +160,8 @@ function Steps({ steps }: { steps: { id: string; name: string; detail: string; s
 }
 
 function Working({ t }: { t: TopicView }) {
-  const { account, model } = useChoiceNames(t.choice), live = useLive(t.id);
+  // What the automatic choice took is known once the answer is there.
+  const { account, model } = useChoiceNames(t.choice), live = useLive(t.id, t.chat);
   return (
     <div className="said" aria-live="polite">
       {account && <div className="said-head"><Logo provider={account.provider} size={15} /><b>Tutor</b><span>{account.name} · {model}</span></div>}
@@ -174,7 +184,7 @@ function QuestionCard({ q, open, mode }: { q: NonNullable<TopicView["question"]>
   );
 }
 
-function Card({ c, topicId, waiting, free }: { c: any; topicId: number; waiting: number[]; free: boolean }) {
+function Card({ c, topicId, chat, waiting, free }: { c: any; topicId: number; chat: number; waiting: number[]; free: boolean }) {
   const box = (icon: Parameters<typeof Icon>[0]["name"], title: ReactNode, body?: ReactNode, button?: ReactNode, tone = "") => (
     <div className="card"><span className={tone} style={{ marginTop: 2 }}><Icon name={icon} /></span><div className="body2"><div>{title}</div>{body && <div className="small dim">{body}</div>}</div>{button}</div>
   );
@@ -190,6 +200,9 @@ function Card({ c, topicId, waiting, free }: { c: any; topicId: number; waiting:
     case "regraded": return box("undo", <>Grade corrected: {c.skill}</>, `${VERDICTS[c.before]?.[0]} became ${VERDICTS[c.after]?.[0].toLowerCase()}. ${c.note}`, undefined, "mint");
     case "cards": return <Offered cards={c.cards} topicId={topicId} />;
     case "source": return box("reader", c.title, c.why, <button className="btn sm" onClick={() => openSource(topicId, c.id)}>Open</button>);
+    case "margin": return box("mark", <>A note in the margin of “{c.title}”</>, <Markdown text={c.note} />, <button className="btn sm" onClick={() => openSource(topicId, c.sourceId, c.anchor)}>Open</button>);
+    case "follow": return <FollowCard topicId={topicId} chat={chat} id={c.id} title={c.title} />;
+    case "book": return <BookCard topicId={topicId} chat={chat} id={c.id} asked={c} />;
     case "reading": {
       const open = waiting.includes(c.id);
       return box("reader", <>Read {c.heading ? <>“{c.heading}” in </> : ""}{c.title}</>, <>Read it for this: {c.purpose}</>, <span className="row">
@@ -241,22 +254,31 @@ function Next({ t }: { t: TopicView }) {
     </Start>
   );
 }
+/** Below a chat beside the lessons. There the learner leads, so little has to be offered. */
+function Beside({ t }: { t: TopicView }) {
+  const last = t.messages[t.messages.length - 1], teach = t.chatKind === "teach", focus = t.skillList.find((s) => s.id === t.focus);
+  if (last?.kind === "problem" || t.session?.pending) return <Trouble t={t} m={last?.kind === "problem" ? last : undefined} />;
+  if (last) return null;
+  return teach ? <Start title={focus ? `Teach “${focus.title}”` : "You teach"} text="The tutor plays someone who doesn't know it yet, and asks back."><button className="btn go" onClick={() => void act(t.id, { type: "go" })}>Start</button></Start>
+    : <Start title="A chat beside the lessons" text="Ask what you like, try an idea out or follow a side road. The tutor knows your plan, your notes and your library, and what you show here counts as well."><button className="btn" onClick={() => void act(t.id, { type: "go" })}>Let the tutor begin</button></Start>;
+}
 const Start = ({ title, text, children, below }: { title: string; text: string; children: ReactNode; below?: ReactNode }) => (
   <div className="empty" style={{ padding: "18px 0" }}><h2>{title}</h2>{text && <p>{text}</p>}<div className="row wrap" style={{ justifyContent: "center" }}>{children}</div>{below}</div>
 );
 
 function Trouble({ t, m }: { t: TopicView; m?: MessageView }) {
   const accounts = useStore((s) => s.app?.accounts) ?? [];
-  const others = accounts.filter((a) => a.id !== t.choice.accountId && a.signedIn && accountLine(a).tone !== "red");
+  // The automatic choice goes on with someone else by itself.
+  const auto = t.choice.accountId === AUTO, others = auto ? [] : accounts.filter((a) => a.id !== t.choice.accountId && a.signedIn && accountLine(a).tone !== "red");
   const retry = (accountId?: string) => attempt(async () => {
     if (accountId) await patch(`/api/topics/${t.id}`, { choice: { accountId, model: "", effort: "" } });
-    await post(`/api/topics/${t.id}/act`, { type: "go" });
+    await post(`/api/topics/${t.id}/act`, { type: "go", chat: t.chat });
   });
   const reason = m?.data.reason as string | undefined;
   const title = !m ? "The last turn was interrupted" : reason === "stopped" ? "Stopped" : reason === "limit" ? `${m.data.account} has reached its plan's limit` : reason === "signin" ? `${m.data.account} isn't signed in` : reason === "missing" ? `${m.data.name} isn't installed` : "The tutor couldn't answer";
   return (
     <div className={`problem ${reason === "limit" || reason === "stopped" || !m ? "limit" : ""}`}>
-      <div><b>{title}</b>{m && reason !== "stopped" && <div className="dim small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.text}</div>}<div className="dim small">What you wrote is saved. Another account can take over at the same point.</div></div>
+      <div><b>{title}</b>{m && reason !== "stopped" && <div className="dim small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.text}</div>}<div className="dim small">What you wrote is saved. {auto ? "The next try goes to whichever account can take it." : "Another account can take over at the same point."}</div></div>
       <div className="row wrap">
         {reason === "signin" && <button className="btn sm go" onClick={() => void attempt(async () => { await post(`/api/accounts/${m!.data.accountId}/signin`); toast("Sign in in the browser window that opens."); })}>Sign in</button>}
         <button className={`btn sm ${reason === "limit" || reason === "signin" ? "" : "go"}`} onClick={() => void retry()}>{m && reason !== "stopped" ? "Try again" : "Continue"}</button>

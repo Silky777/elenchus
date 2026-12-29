@@ -4,7 +4,7 @@ import { TOOL_DIRS } from "../config.ts";
 import { run } from "./process.ts";
 import type { ProviderId } from "./types.ts";
 
-const EXE: Record<ProviderId, string> = { claude: "claude", codex: "codex", antigravity: "agy" };
+const EXE: Record<ProviderId, string> = { claude: "claude", codex: "codex", antigravity: "agy", omp: "omp" };
 const found = new Map<ProviderId, string>();
 
 /** On Windows npm puts only a script beside the programs, which can't be started directly. The program itself is inside the package. */

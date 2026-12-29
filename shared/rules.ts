@@ -129,6 +129,21 @@ export function afterCheck(s: SkillState, checks: Check[], purpose: Purpose, now
   return next;
 }
 
+/** How far down a right answer reaches along what a skill builds on. */
+export const CREDIT_DEPTH = 3;
+/**
+ * A right answer without help on a harder skill also used what that skill builds on. It proves nothing about it,
+ * but its review can wait: half its present interval one step down, a quarter two steps down, and never more than
+ * twice the interval after the last time it was asked about itself. Returns the new date, or null if nothing changes.
+ */
+export function credited(s: SkillState, lastAt: string | null, depth: number, now: Date): string | null {
+  if (s.level < 3 || !s.dueAt || !lastAt) return null;
+  const wait = Math.floor(LADDER[s.step] * 0.5 ** depth);
+  if (wait < 1) return null;
+  const to = [dueIn(wait, now), dueIn(LADDER[s.step] * 2, new Date(lastAt))].sort()[0];
+  return to > s.dueAt ? to : null;
+}
+
 /** A diagnostic can place, but not prove: independence has to be shown in lessons. */
 export function placementCap(checks: Check[]): number {
   if (!checks.length) return 2;

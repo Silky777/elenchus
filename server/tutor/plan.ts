@@ -1,18 +1,27 @@
 import { now, type Db, type Row } from "../db.ts";
 import { Refused } from "../tools.ts";
-import { hoursInAll, questionsFor, questionsLeft, sample, vague, weeksLeft } from "../../shared/plan.ts";
+import { ASKING, hoursInAll, questionsFor, questionsLeft, sample, vague, weeksLeft, type Asking } from "../../shared/plan.ts";
 import { LEVELS } from "../../shared/rules.ts";
 import { checksOf, skillsOf, skillView, stagesOf, stepsOf, unitsOf } from "./state.ts";
 
 /** The learning plan: stages hold units, units hold skills, skills hold steps. Small topics have units only. */
 
-export interface NewSkill { id?: number; title: string; description?: string; steps?: (string | { id?: number; title: string })[] }
-export interface NewUnit { id?: number; title: string; aim?: string }
+export interface NewSkill { id?: number; title: string; description?: string; steps?: (string | { id?: number; title: string })[]; /** Ids or titles of skills that come before it. */ needs?: (number | string)[] }
+export interface NewUnit { id?: number; title: string; aim?: string; /** What it teaches of a book that the plan follows. */ covers?: Covered[] }
+export interface Covered { source: number; section: string; title: string }
+/** Reading that goes with a unit. Without a source it is something the learner doesn't have yet. */
+export interface PlannedReading { source?: number; section?: string; what: string; why: string }
+/** A question before the plan. Without options the learner writes. */
+export interface PlanQuestion { question: string; why?: string; kind?: "one" | "many" | "text" | "scale"; options: string[]; low?: string; high?: string }
 export interface NewStage { id?: number; title: string; outcome?: string; units: NewUnit[] }
 /** What the planner knows besides the plan itself. */
 export interface PlanFacts {
   summary?: string; hours?: number; basis?: string; language?: string; checked?: boolean; coarse?: number;
-  questions?: { question: string; options: string[] }[]; answers?: { question: string; answer: string }[];
+  /** How much the learner wants to be asked, the rounds so far, and whether they have asked for more or said that it's enough. */
+  asking?: Asking; rounds?: number; extra?: number; enough?: boolean; more?: boolean;
+  questions?: PlanQuestion[]; answers?: { question: string; answer: string }[];
+  /** The books that the plan follows chapter by chapter, and the chapters it leaves out. */
+  books?: number[]; leftOut?: (Covered & { why: string })[];
   wish?: string; notes?: string[]; problem?: string; choice?: { accountId: string; model: string; effort: string } | null;
 }
 export const factsOf = (topic: Row): PlanFacts => JSON.parse(topic.plan || "{}");
@@ -20,6 +29,10 @@ export function setFacts(db: Db, topicId: number, more: PlanFacts) {
   const t = db.get("SELECT plan FROM topics WHERE id=?", topicId);
   if (t) db.update("topics", topicId, { plan: JSON.stringify({ ...factsOf(t), ...more }) });
 }
+
+export const askingOf = (v: unknown): Asking => (typeof v === "string" && v in ASKING ? v as Asking : "needed");
+/** What is left of the questions before the plan. */
+export function roundsLeft(f: PlanFacts) { const a = ASKING[f.asking ?? "needed"]; return { left: f.enough ? 0 : Math.max(0, a.rounds + (f.extra ?? 0) - (f.rounds ?? 0)), most: a.most }; }
 
 export const MOST_SKILLS = 12;
 const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
@@ -38,7 +51,8 @@ function saveSteps(db: Db, topicId: number, skillId: number, steps: NonNullable<
 }
 
 /** Puts skills into a unit. A new skill with the title of an old one is that skill: its history must not get lost. */
-function placeSkills(db: Db, topicId: number, unitId: number, skills: NewSkill[], old: Row[], kept: Set<number>) {
+function placeSkills(db: Db, topicId: number, unitId: number, skills: NewSkill[], old: Row[], kept: Set<number>): [number, NewSkill][] {
+  const placed: [number, NewSkill][] = [];
   skills.forEach((s, k) => {
     const was = old.find((x) => x.id === s.id && !kept.has(x.id)) ?? old.find((x) => !kept.has(x.id) && same(x.title, s.title));
     let id = was?.id as number | undefined;
@@ -46,7 +60,22 @@ function placeSkills(db: Db, topicId: number, unitId: number, skills: NewSkill[]
     else id = db.insert("skills", { topic_id: topicId, unit_id: unitId, title: s.title, description: s.description ?? "", position: k });
     kept.add(id);
     if (s.steps) saveSteps(db, topicId, id, s.steps);
+    placed.push([id, s]);
   });
+  return placed;
+}
+/** What a skill builds on. Only what comes earlier in the plan counts, so nothing can depend on itself. */
+function linkNeeds(db: Db, topicId: number, placed: [number, NewSkill][]) {
+  if (!placed.some(([, s]) => s.needs)) return;
+  const all = skillsOf(db, topicId), at = new Map(all.map((s, i) => [s.id as number, i]));
+  for (const [id, s] of placed) {
+    if (!s.needs) continue;
+    db.run("DELETE FROM skill_needs WHERE skill_id=?", id);
+    for (const n of s.needs) {
+      const it = typeof n === "number" ? all.find((x) => x.id === n) : all.findLast((x) => same(x.title, n) && at.get(x.id)! < at.get(id)!);
+      if (it && at.get(it.id)! < at.get(id)!) db.run("INSERT OR IGNORE INTO skill_needs(skill_id, needs_id) VALUES (?,?)", id, it.id);
+    }
+  }
 }
 function dropSkill(db: Db, s: Row) {
   if (checksOf(db, s.id).length) db.update("skills", s.id, { retired: 1 });
@@ -57,29 +86,35 @@ function dropUnit(db: Db, id: number) {
   if (db.get("SELECT 1 FROM skills WHERE unit_id=?", id)) db.update("units", id, { state: "gone" });
   else db.run("DELETE FROM units WHERE id=?", id);
 }
-const keepFocus = (db: Db, topicId: number) =>
+const keepFocus = (db: Db, topicId: number) => {
   db.run("UPDATE topics SET focus_skill=NULL WHERE id=? AND focus_skill NOT IN (SELECT id FROM skills WHERE topic_id=? AND retired=0)", topicId, topicId);
+  db.run("UPDATE chats SET focus_skill=NULL WHERE topic_id=? AND focus_skill NOT IN (SELECT id FROM skills WHERE topic_id=? AND retired=0)", topicId, topicId);
+};
 
 /** The whole map of a small topic at once. */
 export function saveMap(db: Db, topicId: number, units: (NewUnit & { later?: boolean; skills: NewSkill[] })[]) {
   db.tx(() => {
     const oldUnits = db.all("SELECT * FROM units WHERE topic_id=?", topicId), oldSkills = db.all("SELECT * FROM skills WHERE topic_id=?", topicId);
-    const keptUnits = new Set<number>(), kept = new Set<number>();
+    const keptUnits = new Set<number>(), kept = new Set<number>(), placed: [number, NewSkill][] = [];
     units.forEach((u, i) => {
       const state = u.later && !u.skills.length ? "later" : "open";
       let id = oldUnits.find((x) => x.id === u.id)?.id as number | undefined;
       if (id) db.update("units", id, { title: u.title, position: i, state });
       else id = db.insert("units", { topic_id: topicId, title: u.title, position: i, state });
       keptUnits.add(id);
-      placeSkills(db, topicId, id, u.skills, oldSkills, kept);
+      placed.push(...placeSkills(db, topicId, id, u.skills, oldSkills, kept));
     });
     for (const s of oldSkills) if (!kept.has(s.id)) dropSkill(db, s);
     for (const u of oldUnits) if (!keptUnits.has(u.id)) dropUnit(db, u.id);
+    linkNeeds(db, topicId, placed);
     keepFocus(db, topicId);
   });
 }
 
 const worked = (db: Db, unitId: number) => !!db.get("SELECT 1 FROM checks c JOIN skills s ON s.id=c.skill_id WHERE s.unit_id=? AND s.retired=0 LIMIT 1", unitId);
+
+/** The unit that stands already for one in a new outline: the same id, or else the same title. */
+export const unitBefore = (old: Row[], u: NewUnit) => old.find((o) => o.id === u.id) ?? old.find((o) => same(o.title, u.title));
 
 /** Stages and units, without their skills. An agent can't drop what the learner has worked on; the learner can. */
 export function saveOutline(db: Db, topicId: number, stages: NewStage[], by: "agent" | "learner") {
@@ -104,7 +139,7 @@ export function saveOutline(db: Db, topicId: number, stages: NewStage[], by: "ag
       else id = db.insert("stages", { topic_id: topicId, title: s.title.trim(), outcome: s.outcome?.trim() ?? "", position: i });
       kept.add(id);
       for (const u of s.units) {
-        const was = keep.get(u), row = { title: u.title.trim(), aim: u.aim?.trim() || was?.aim || "", position: at++, stage_id: id };
+        const was = keep.get(u), row = { title: u.title.trim(), aim: u.aim?.trim() || was?.aim || "", position: at++, stage_id: id, ...(u.covers ? { covers: JSON.stringify(u.covers) } : {}) };
         if (was) db.update("units", was.id, row);
         else db.insert("units", { topic_id: topicId, state: "later", ...row });
       }
@@ -116,7 +151,7 @@ export function saveOutline(db: Db, topicId: number, stages: NewStage[], by: "ag
 }
 
 /** The skills and steps of one unit. */
-export function saveUnit(db: Db, topicId: number, unitId: number, u: { title?: string; aim?: string; skills: NewSkill[] }, by: "agent" | "learner") {
+export function saveUnit(db: Db, topicId: number, unitId: number, u: { title?: string; aim?: string; skills: NewSkill[]; demand?: number; reading?: PlannedReading[] }, by: "agent" | "learner") {
   const unit = unitsOf(db, topicId).find((x) => x.id === unitId);
   if (!unit) throw new Refused(`There is no unit ${unitId}. The units are: ${unitsOf(db, topicId).map((x) => `${x.id} "${x.title}"`).join(", ").slice(0, 2500) || "none yet"}.`);
   const all = skillsOf(db, topicId), here = all.filter((s) => s.unit_id === unitId);
@@ -131,10 +166,10 @@ export function saveUnit(db: Db, topicId: number, unitId: number, u: { title?: s
     if (lost.length) throw new Refused(`The learner has already worked on ${lost.map((s) => `skill ${s.id} "${s.title}"`).join(", ")}. Keep ${lost.length > 1 ? "them" : "it"}.`);
   }
   db.tx(() => {
-    const kept = new Set<number>();
-    placeSkills(db, topicId, unitId, u.skills, here, kept);
+    const kept = new Set<number>(), placed = placeSkills(db, topicId, unitId, u.skills, here, kept);
     for (const s of here) if (!kept.has(s.id)) dropSkill(db, s);
-    db.update("units", unitId, { state: u.skills.length ? "open" : "later", ...(u.title?.trim() ? { title: u.title.trim() } : {}), ...(u.aim?.trim() ? { aim: u.aim.trim() } : {}) });
+    db.update("units", unitId, { state: u.skills.length ? "open" : "later", ...(u.title?.trim() ? { title: u.title.trim() } : {}), ...(u.aim?.trim() ? { aim: u.aim.trim() } : {}), ...(u.demand ? { demand: u.demand } : {}), ...(u.reading ? { reading: JSON.stringify(u.reading) } : {}) });
+    linkNeeds(db, topicId, placed);
     keepFocus(db, topicId);
   });
 }
@@ -170,12 +205,15 @@ export function nextSkill(db: Db, topic: Row): Row | undefined {
 /** One unit in full, as an agent reads it. */
 export function unitText(db: Db, topic: Row, unit: Row, at = new Date()): string {
   const skills = skillsOf(db, topic.id).filter((s) => s.unit_id === unit.id).map((s) => skillView(db, s, topic.target, at));
-  const head = `Unit ${unit.id} "${unit.title}"${unit.aim ? `: ${unit.aim}` : ""}`;
+  const reading = (JSON.parse(unit.reading ?? "[]") as PlannedReading[]).map((r) => `\n    - ${r.source ? `source ${r.source}${r.section ? `, section ${r.section}` : ""}: ` : "not in the library: "}${r.what} (${r.why})`).join("");
+  const covers = (JSON.parse(unit.covers ?? "[]") as Covered[]).map((c) => `source ${c.source} ${c.section} "${c.title}"`).join(", ");
+  const head = `Unit ${unit.id} "${unit.title}"${unit.aim ? `: ${unit.aim}` : ""}${covers ? `\n  It teaches from the book: ${covers}` : ""}${reading ? `\n  Reading that belongs to it:${reading}` : ""}`;
   if (!skills.length) return `${head}\n  (no skills yet)`;
+  const needs = Map.groupBy(db.all("SELECT n.skill_id, n.needs_id FROM skill_needs n JOIN skills s ON s.id=n.skill_id JOIN skills b ON b.id=n.needs_id WHERE s.unit_id=? AND b.retired=0", unit.id), (n) => n.skill_id as number);
   return [head, ...skills.map((s) => {
     const tags = [s.id === topic.focus_skill && "focus", s.due && "DUE for review", s.atTarget && (s.held ? "at target, held" : "at target")].filter(Boolean).map((t) => ` [${t}]`).join("");
     const steps = s.steps.map((x) => `\n    step ${x.id}${x.shown ? " [shown]" : ""} ${x.title}`).join("");
-    return `  skill ${s.id} "${s.title}": level ${s.level} (${LEVELS[s.level]})${tags}${s.needs.length ? `; next level needs ${s.needs.join(", ")}` : ""}${s.description ? `\n    ${s.description}` : ""}${steps}`;
+    return `  skill ${s.id} "${s.title}": level ${s.level} (${LEVELS[s.level]})${tags}${needs.has(s.id) ? `; builds on ${needs.get(s.id)!.map((n) => n.needs_id).join(", ")}` : ""}${s.needs.length ? `; next level needs ${s.needs.join(", ")}` : ""}${s.description ? `\n    ${s.description}` : ""}${steps}`;
   }), unit.journal && `  Journal: ${unit.journal}`].filter(Boolean).join("\n");
 }
 

@@ -5,18 +5,20 @@ if (!process.env.ELENCHUS_DATA) throw new Error("Set ELENCHUS_DATA to an empty f
 const { App } = await import("../../server/app.ts");
 const { openDb } = await import("../../server/db.ts");
 const { Tutor } = await import("../../server/tutor/tutor.ts");
-const { saveMap, saveOutline, saveUnit } = await import("../../server/tutor/plan.ts");
+const { saveMap, saveOutline, saveUnit, setFacts } = await import("../../server/tutor/plan.ts");
 const { addNote } = await import("../../server/notes.ts");
 const { addCard, rate } = await import("../../server/cards.ts");
 const { addAddition } = await import("../../server/additions/additions.ts");
 const { spend } = await import("../../server/progress.ts");
-const { pasted, store } = await import("../../server/sources/library.ts");
+const { copySource, fromFile, pasted, store } = await import("../../server/sources/library.ts");
+const { addMark } = await import("../../server/sources/books.ts");
+const { book, makePdf } = await import("../zip.ts");
 
 const db = openDb(), tutor = new Tutor(new App(db));
 if (db.get("SELECT 1 FROM topics")) throw new Error("There is something in this folder already.");
 const day = 86_400_000, ago = (days: number, minutes = 0) => new Date(Date.now() - days * day + minutes * 60_000).toISOString();
 
-const id = tutor.create({ title: "Bayesian statistics", goal: "Build and criticise my own models\n\n- read a paper and say what its prior does\n- know when *not* to trust a posterior", plan: true, hoursWeek: 6 });
+const id = tutor.create({ title: "Bayesian statistics", goal: "Build and criticise my own models\n\n- read a paper and say what its prior does\n- know when *not* to trust a posterior", plan: true, hoursWeek: 6, until: new Date(Date.now() + 90 * day).toISOString().slice(0, 10) });
 saveOutline(db, id, [
   { title: "Uncertainty as probability", outcome: "Turn a story into a model with one unknown", units: [{ title: "Counting and conditioning", aim: "From outcomes to odds" }, { title: "Priors and evidence", aim: "What data can and can't change" }] },
   { title: "Models with several unknowns", outcome: "Build a hierarchical model and defend it", units: [{ title: "Joint distributions", aim: "Marginals, slices and shape" }, { title: "Partial pooling", aim: "Groups that inform each other" }] },
@@ -28,7 +30,8 @@ const SKILLS = [
   ["Explain what a prior does", "Find where a prior stops mattering", "Derive the Beta-Binomial update"],
   ["Read a joint density", "Marginalise a nuisance parameter"], ["Say when to pool", "Derive the shrinkage factor"], ["Show why detailed balance is enough"], ["Design a posterior predictive check"],
 ];
-SKILLS.forEach((titles, i) => saveUnit(db, id, units[i], { skills: titles.map((title) => ({ title, description: "Shown by a case the learner hasn't seen, with the reason in their own words.", steps: ["State it for the smallest case", "Say what changes when one number changes", "Find a case where it fails"] })) }, "agent"));
+const NEEDS: Record<string, string[]> = { "Turn a story into a sample space": [SKILLS[0][0]], "Update odds with a likelihood ratio": [SKILLS[0][1]], "Judge independence from a story": [SKILLS[0][1]], "Explain what a prior does": [SKILLS[0][2]], "Find where a prior stops mattering": [SKILLS[1][0]], "Derive the Beta-Binomial update": [SKILLS[0][2], SKILLS[1][0]], "Read a joint density": [SKILLS[0][3]], "Marginalise a nuisance parameter": [SKILLS[2][0]], "Say when to pool": [SKILLS[2][1], SKILLS[1][1]], "Derive the shrinkage factor": [SKILLS[3][0]] };
+SKILLS.forEach((titles, i) => saveUnit(db, id, units[i], { skills: titles.map((title) => ({ title, needs: NEEDS[title] ?? [], description: "Shown by a case the learner hasn't seen, with the reason in their own words.", steps: ["State it for the smallest case", "Say what changes when one number changes", "Find a case where it fails"] })) }, "agent"));
 const skills = db.all("SELECT id FROM skills WHERE topic_id=? ORDER BY id", id).map((s) => s.id as number);
 db.run("UPDATE topics SET plan_ok=1, plan_state='ready', focus_skill=? WHERE id=?", skills[2], id);
 
@@ -51,6 +54,58 @@ turn(0, 2, "edge_case", "When would the same test leave the odds exactly where t
 const q = db.insert("questions", { topic_id: id, session_id: current, skills: JSON.stringify([skills[2]]), purpose: "learn", kind: "teach_back", prompt: "Explain to someone who has never seen a formula why **two** positive tests can say much more than one, and when they don't.", state: "open", created_at: ago(0, -2), step_id: db.get("SELECT id FROM steps WHERE skill_id=? ORDER BY position LIMIT 1 OFFSET 2", skills[2])!.id });
 db.insert("messages", { topic_id: id, session_id: current, role: "tutor", kind: "say", text: "You used the ratio once. The next step is to use it twice.", data: JSON.stringify({ questionId: q, provider: "claude", account: "Claude", model: "", cards: [{ type: "cards", cards: [{ front: "Odds after evidence", back: "Prior odds times likelihood ratio" }] }] }), created_at: ago(0, -2) });
 db.run("UPDATE questions SET created_at=? WHERE id=?", ago(0, -4), last);
+
+// Material: a book in chapters, a PDF, what is marked in them, and a book the tutor would like to have.
+const chapter = (h: string, ...p: string[]) => `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title/></head><body><h1>${h}</h1>${p.map((x) => (x.startsWith("## ") ? `<h2>${x.slice(3)}</h2>` : `<p>${x}</p>`)).join("")}</body></html>`;
+const long = (n: number) => Array.from({ length: n }, (_, i) => `Case ${i + 1}. Someone tells you that a coin came up heads ${i + 3} times in a row and asks what comes next. Before you answer, say what you believed about the coin, because the run alone doesn't tell you.`);
+const chance = await fromFile("chance.epub", book({
+  "OEBPS/text/one.xhtml": chapter("1 Counting", "Two dice fall in <em>thirty-six</em> ways, since each of six goes with each of six. Seven comes up in six of them, more often than any other sum.", "## Order", "Whether order matters is a decision about the story, not about the dice. Once it is made, it has to be kept to the end.", ...long(14)),
+  "OEBPS/text/two b.xhtml": chapter("2 Independence", "A coin has no memory of its last throw. A person who watches it has one, and that is where most mistakes begin.", "## Evidence", "Two pieces of evidence count twice only if the second could have come out differently once you know the first.", ...long(10)),
+}));
+const paper = await fromFile("base-rates.pdf", makePdf([
+  ["Base rates and the second test", "", "A test that is right nine times out of ten sounds convincing.", "How convincing it is depends on how rare the illness is.", "", "1. The first test", "", "Out of a thousand people ten are ill. The test finds nine of them.", "It also reports fifty of the healthy ones."],
+  ["2. The second test", "", "A second test helps as much as the first only if its errors", "have nothing to do with the errors of the first.", "", "If both react to the same harmless protein, the second test", "repeats what the first has said."],
+  ["3. What to ask", "", "Ask which people were tested, and why they came."],
+]));
+const read = store(db, id, chance, { addedBy: "learner" }), pdf = store(db, id, paper, { why: "Short, and exactly on two tests in a row", addedBy: "agent" });
+const from = (s: number) => db.get("SELECT * FROM sources WHERE id=?", s)!, at = (s: number, name: RegExp) => (JSON.parse(from(s).outline) as { anchor: string; heading: string }[]).find((o) => name.test(o.heading))?.anchor ?? "";
+addMark(db, from(read), { anchor: at(read, /Counting/), quote: "Seven comes up in six of them", colour: "yellow", by: "learner" });
+addMark(db, from(read), { anchor: at(read, /Order/), quote: "a decision about the story, not about the dice", colour: "green", note: "So I have to **write it down** first.", by: "learner" });
+addMark(db, from(read), { anchor: at(read, /Order/), quote: "it has to be kept to the end", note: "Look for the place where you dropped it in yesterday's third answer.", by: "tutor" });
+addMark(db, from(pdf), { anchor: "p1", quote: "It also reports fifty of the healthy ones.", colour: "blue", note: "This number decides it.", by: "learner" });
+db.update("units", units[1], { reading: JSON.stringify([{ source: read, section: at(read, /Evidence/), what: "Independence, the part on evidence", why: "It says when two tests count twice" }, { what: "Any chapter on conjugate priors", why: "For the derivation in the last skill" }]) });
+db.insert("readings", { topic_id: id, source_id: pdf, anchor: "p2", heading: "Page 2", purpose: "Find out **when** a second test adds nothing.", state: "assigned", created_at: ago(0, -2) });
+db.insert("wants", { topic_id: id, title: "Doing Bayesian Data Analysis", author: "John K. Kruschke", edition: "2nd edition", why: "Its chapters on hierarchical models go at your pace and have exercises I can build on.", created_at: ago(1), updated_at: ago(1) });
+
+// Chats beside the lessons.
+const say = (chat: number, role: string, kind: string, text: string, data: object = {}, minutes = -30) => { const s = db.get("SELECT id FROM sessions WHERE chat_id=?", chat)!.id; db.insert("messages", { topic_id: id, session_id: s, role, kind, text, data: JSON.stringify(data), created_at: ago(0, minutes) }); };
+const aside = tutor.open(id, { kind: "talk", title: "Is a p-value a likelihood?" }), teach = tutor.open(id, { kind: "teach", skill: skills[2] });
+say(aside, "learner", "answer", "Is a p-value the same as the likelihood of the hypothesis?");
+say(aside, "tutor", "say", "Before I say anything: what would you have to *assume* to work out a p-value at all?", { provider: "codex", account: "Codex", model: "", auto: true, why: "Answers here are plainly right or wrong" });
+say(teach, "tutor", "say", "Hi, I have a test result in my hand and I'm scared. It says positive. So I have it, right?", { provider: "claude", account: "Claude", model: "", auto: true, why: "Here a wrong answer can look right" });
+
+// A plan that begins with questions.
+const asks = tutor.create({ title: "Build a wooden sailing boat", goal: "A dinghy of about four metres that I trust with my children in it", plan: true });
+db.run("UPDATE topics SET plan_state='asking', plan=? WHERE id=?", JSON.stringify({ asking: "thorough", rounds: 1, questions: [
+  { question: "What have you built out of wood so far?", kind: "one", options: ["Nothing yet", "Shelves and boxes", "Furniture with real joints", "Something with curved planks"], why: "It decides where the plan begins" },
+  { question: "What do you have to work with?", kind: "many", options: ["Hand tools", "A band saw", "A planer", "Room for a hull of four metres", "Someone who can help lift"] },
+  { question: "How sure are you with lofting, that is drawing a hull in full size from a table of offsets?", kind: "scale", options: [], low: "never heard of it", high: "done it" },
+  { question: "A plank is 18 mm thick and has to follow a curve with a radius of 60 cm. What would you do, and what could go wrong?", kind: "text", options: [], why: "A small task that shows where you stand" },
+] }), asks);
+
+// "Teach me this textbook": a plan that goes through a book, and says what it leaves out.
+const whole = tutor.create({ title: "Chance & Reason", goal: "Teach me this textbook", plan: true, target: 5 }), own = copySource(db, read, whole);
+const first = at(own, /Counting/), second = at(own, /Independence/), cover = at(own, /Cover/);
+saveOutline(db, whole, [{ title: "The whole book", outcome: "Explains to a friend why a coin has no memory, and what a second piece of evidence is worth", units: [
+  { title: "Counting what can happen", aim: "From a story to the cases in it", covers: [{ source: own, section: first, title: "1 Counting" }] },
+  { title: "What doesn't depend on what", aim: "When two things count twice", covers: [{ source: own, section: second, title: "2 Independence" }] },
+] }], "agent");
+db.all("SELECT id FROM units WHERE topic_id=? ORDER BY id", whole).forEach((u, i) => saveUnit(db, whole, u.id, {
+  skills: [{ title: i ? "Tell independent evidence from repeated evidence" : "Count the cases of a story", description: "For a story they haven't seen, with the reason.", steps: ["Say what the cases are", "Decide whether order matters", "Work out the first exercise of the chapter"] }],
+  reading: [{ source: own, section: i ? second : first, what: i ? "Chapter 2" : "Chapter 1, up to the first exercise", why: "After you have tried the opening question by yourself" }],
+}, "agent"));
+setFacts(db, whole, { summary: "The book is short and builds straight up, so the plan keeps its order. Each chapter begins with a question that you try before you read.", hours: 9, basis: "The length of its two chapters and their exercises", books: [own], leftOut: cover ? [{ source: own, section: cover, title: "Cover", why: "There is only a picture on it." }] : [], checked: true });
+db.run("UPDATE topics SET plan_state='ready' WHERE id=?", whole);
 
 const two = tutor.create({ title: "Spanish for a year in Valencia", goal: "Hold my own at a dinner table" });
 saveMap(db, two, [{ title: "Past tenses", later: false, skills: [{ title: "Choose between imperfect and preterite" }, { title: "Tell a story in order" }] }] as Parameters<typeof saveMap>[2]);

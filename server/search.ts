@@ -5,7 +5,7 @@ import { coveredTopics } from "./params.ts";
 import { noteTitle } from "../shared/markup.ts";
 
 /** One search over everything: topics, skills, notes, sources, cards and what was said, also years ago. */
-export interface Hit { type: "topic" | "skill" | "note" | "source" | "message" | "card"; id: number; topicId: number; topic: string; title: string; text: string; anchor?: string; at?: string }
+export interface Hit { type: "topic" | "skill" | "note" | "source" | "message" | "card"; id: number; topicId: number; topic: string; title: string; text: string; anchor?: string; at?: string; /** The chat in which it was said. 0 stands for the lessons. */ chat?: number }
 
 const EACH = 8;
 export function searchAll(db: Db, q: string): { hits: Hit[]; covered: string[] } {
@@ -29,10 +29,10 @@ export function searchAll(db: Db, q: string): { hits: Hit[]; covered: string[] }
       hits.push({ type: "source", id: p.source_id, topicId: p.topic_id, topic: p.topic, title: p.title, text: `${p.heading && p.heading !== p.title ? `${p.heading}: ` : ""}${around(p.text)}`, anchor: p.anchor });
     }
   }
-  const said = db.all(`SELECT m.id, m.topic_id, m.role, m.text, m.created_at, t.title topic FROM messages m JOIN topics t ON t.id=m.topic_id WHERE m.role IN ('learner','tutor') AND ${all("m.text")} ORDER BY m.id DESC LIMIT 60`, ...like);
-  const asked = db.all(`SELECT m.id, m.topic_id, 'tutor' role, q.prompt text, m.created_at, t.title topic FROM questions q JOIN messages m ON m.session_id=q.session_id AND m.role='tutor' AND json_extract(m.data,'$.questionId')=q.id JOIN topics t ON t.id=q.topic_id WHERE ${all("q.prompt")} ORDER BY q.id DESC LIMIT 60`, ...like);
+  const said = db.all(`SELECT m.id, m.topic_id, m.role, m.text, m.created_at, t.title topic, x.chat_id chat FROM messages m JOIN topics t ON t.id=m.topic_id LEFT JOIN sessions x ON x.id=m.session_id WHERE m.role IN ('learner','tutor') AND ${all("m.text")} ORDER BY m.id DESC LIMIT 60`, ...like);
+  const asked = db.all(`SELECT m.id, m.topic_id, 'tutor' role, q.prompt text, m.created_at, t.title topic, x.chat_id chat FROM questions q JOIN messages m ON m.session_id=q.session_id AND m.role='tutor' AND json_extract(m.data,'$.questionId')=q.id JOIN topics t ON t.id=q.topic_id LEFT JOIN sessions x ON x.id=q.session_id WHERE ${all("q.prompt")} ORDER BY q.id DESC LIMIT 60`, ...like);
   const messages = new Map([...said, ...asked].filter((m) => open(m as { topic_id: number })).map((m) => [m.id as number, m]));
-  for (const m of [...messages.values()].sort((a, b) => b.id - a.id).slice(0, 12)) hits.push({ type: "message", id: m.id, topicId: m.topic_id, topic: m.topic, title: m.role === "tutor" ? "Tutor" : "You", text: around(m.text), at: m.created_at });
+  for (const m of [...messages.values()].sort((a, b) => b.id - a.id).slice(0, 12)) hits.push({ type: "message", id: m.id, topicId: m.topic_id, topic: m.topic, title: m.role === "tutor" ? "Tutor" : "You", text: around(m.text), at: m.created_at, chat: m.chat ?? 0 });
   return { hits, covered: db.all("SELECT id, title FROM topics").filter((t) => hidden.has(t.id)).map((t) => t.title as string) };
 }
 export const searchRoutes = (r: Router, app: App) => r.on("GET", "/api/search", ({ query }) => searchAll(app.db, query.get("q") ?? ""));

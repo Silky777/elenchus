@@ -3,13 +3,16 @@ import type { App } from "../app.ts";
 import { now, type Row } from "../db.ts";
 import { Refused, ok, type Tool, type ToolResult } from "../tools.ts";
 import {
-  afterCheck, ANSWERS_AFTER_TELLING, dueIn, isDue, justRead, KINDS, LADDER, LEVELS, MISSES_BEFORE_TELLING, placementCap, quoted, type Purpose, type Verdict,
+  afterCheck, ANSWERS_AFTER_TELLING, CREDIT_DEPTH, credited, dueIn, isDue, justRead, KINDS, LADDER, LEVELS, MISSES_BEFORE_TELLING, placementCap, quoted, type Purpose, type Verdict,
 } from "../../shared/rules.ts";
+import { addMark, marksOf, wantsOf } from "../sources/books.ts";
 import { load, searchPassages, sectionText, store } from "../sources/library.ts";
+import type { Section } from "../../shared/book.ts";
+import { locate } from "../../shared/anchor.ts";
 import { searchArxiv, searchWikipedia } from "../sources/search.ts";
 import { assessmentStep, coverage, diagnosticLimits, diagnosticStep, dueLines, inert } from "./brief.ts";
 import { concrete, factsOf, MOST_SKILLS, nextSkill, planText, saveMap, saveUnit, setFacts, showSteps, unitNow, unitText } from "./plan.ts";
-import { checksOf, missesOf, openSession, skillsOf, skillView, stageReadiness, stagesOf, stateOf, stepsLeft, stepsOf, toCheck, unitsOf } from "./state.ts";
+import { below, checksOf, dropOpen, missesOf, needsOf, openSession, setFocus, skillsOf, skillView, stageReadiness, stagesOf, stateOf, stepsLeft, stepsOf, toCheck, topicIn, unitsOf } from "./state.ts";
 import { noteTitle } from "../../shared/markup.ts";
 
 /** What one tutor turn has done so far. */
@@ -20,6 +23,15 @@ export interface Turn {
   /** The turn is complete: a question is asked, a reading is set or the session is closed. */
   done: boolean;
   cards: Record<string, unknown>[];
+  /** Which chat of the topic, 0 for the lessons. */
+  chat: number;
+  /** What has been written so far, and how to take it back. */
+  said: () => string;
+  unsay: () => void;
+  /** An explanation was recorded in this turn, so the text may say what is so. */
+  told: boolean;
+  /** Its question was sent back once because the text gave the answer away. */
+  warned: boolean;
   /** The skills whose numbers this conversation has been given. A number the tutor made up would file an answer under the wrong skill for good. */
   seen: Set<number>;
 }
@@ -32,12 +44,18 @@ export const SKILL = z.object({
   id: z.number().int().optional().describe("Only for a skill that exists already"),
   title: z.string().min(2).describe("Short: what the learner can do. Starts with a verb that can be seen: derive, predict, build, translate, explain why"),
   description: z.string().default("").describe("What counts as being able to do it, concretely enough that two people would judge an answer alike"),
+  needs: z.array(z.union([z.number().int(), z.string()])).max(6).optional().describe("The earlier skills that this one uses directly: ids, or exact titles for skills of the same unit. Only what a right answer here would really show as well"),
   steps: z.array(z.string().min(3)).default([]).describe("2 to 9 steps in order: what the learner works out on the way to this skill. Name the question, never the answer, because the learner reads it"),
 });
 export const WRITE_UNIT: Tool = {
   name: "write_unit",
   description: "Write or rewrite the skills of one unit, each with its steps. Send all skills of the unit: those you leave out are removed. Steps with unchanged wording keep what was shown for them.",
-  input: z.object({ unit: z.number().int(), title: z.string().optional(), aim: z.string().optional().describe("What this unit is for, in one sentence"), skills: z.array(SKILL).min(1) }),
+  input: z.object({ unit: z.number().int(), title: z.string().optional(), aim: z.string().optional().describe("What this unit is for, in one sentence"), skills: z.array(SKILL).min(1),
+    demand: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional().describe("How hard it is to judge answers in this unit. 1: plainly right or wrong (vocabulary, simple procedures). 2: usual. 3: a wrong answer can look right to a good student (proofs, subtle arguments, research)"),
+    reading: z.array(z.object({
+      source: z.number().int().optional().describe("Id in the library. Leave it out for something the learner doesn't have yet"), section: z.string().optional().describe("Section id from the outline of the source"),
+      what: z.string().min(3).max(300).describe("What to read: chapter, section, pages"), why: z.string().min(8).max(300).describe("What it is for here, and whether it comes before or after they have tried by themselves"),
+    })).max(5).optional().describe("The reading that belongs to this unit. The tutor assigns it when the time has come") }),
 };
 export const LOOK_AT_PLAN: Tool = {
   name: "look_at_plan",
@@ -158,6 +176,21 @@ export const TUTOR_TOOLS: Tool[] = [
     input: z.object({ url: z.string(), why: z.string().default("").describe("One sentence to the learner: what it is good for") }),
   },
   {
+    name: "annotate",
+    description: "Write into the margin of a source the learner has, beside a passage: a question to answer there, a pointer to what it connects with, a warning about a common misreading. Never a summary and never the answer to something you want to ask. Best together with assign_reading.",
+    input: z.object({ source: z.number().int(), section: z.string().describe("Section id where the passage stands"), quote: z.string().min(12).max(600).describe("The exact words of the passage, one sentence or part of one"), note: z.string().min(8).max(500) }),
+  },
+  {
+    name: "request_book",
+    description: "Ask the learner to get a textbook or another text that isn't free on the web, and that this goal really needs. They have said that they can get books. Name the one that serves best and not several alike. They see the request at once; go on without it until it is there.",
+    input: z.object({ title: z.string().min(2).max(200), author: z.string().max(160).default(""), edition: z.string().max(80).default("").describe("Only if it matters"), why: z.string().min(10).max(400).describe("To the learner: what they will do with it, and which part of the plan it carries") }),
+  },
+  {
+    name: "follow_book",
+    description: "The learner wants to learn a whole book or text that is in the library, as in \"teach me this textbook\". They get the choice to put it into this plan or to make it a topic of its own, and a planner then works through all its chapters. For one chapter or passage you don't need this: teach it here.",
+    input: z.object({ source: z.number().int() }),
+  },
+  {
     name: "assign_reading",
     description: "Send the learner to read a source with a purpose. It ends your turn; they come back when they have read it.",
     input: z.object({
@@ -190,7 +223,7 @@ export const TUTOR_TOOLS: Tool[] = [
 ];
 
 type Args = Record<string, any>;
-interface Outline { anchor: string; heading: string; depth: number }
+type Outline = Section;
 
 export class TutorTools {
   app: App;
@@ -198,8 +231,8 @@ export class TutorTools {
 
   async call(turn: Turn, tool: Tool, args: Args): Promise<ToolResult> {
     const { db } = this.app;
-    const topic = db.get("SELECT * FROM topics WHERE id=?", turn.topicId);
-    const session = openSession(db, turn.topicId);
+    const topic = topicIn(db, turn.topicId, turn.chat);
+    const session = openSession(db, turn.topicId, turn.chat);
     if (turn.done) throw new Refused("Your turn is over. Stop here; the learner's reply comes as the next message.");
     if (!topic || !session) throw new Refused("This session is closed. End your turn.");
     const run = (this as any)[tool.name] as (t: Turn, a: Args, topic: Row, session: Row) => ToolResult | Promise<ToolResult>;
@@ -223,16 +256,24 @@ export class TutorTools {
     if (!u) throw new Refused(`There is no unit ${id}. look_at_plan shows the units.`);
     return u;
   }
-  private source(topic: Row, id: number): Row {
+  source(topic: Row, id: number): Row {
     const s = this.app.db.get("SELECT * FROM sources WHERE id=? AND topic_id=? AND state='ready'", id, topic.id);
     if (!s) throw new Refused(`There is no source ${id} in the library.`);
     return s;
+  }
+  /** Planned reading that names a source has to be there. */
+  readable(topic: Row, reading?: Args[]) {
+    for (const r of reading ?? []) {
+      if (!r.source) continue;
+      const s = this.source(topic, r.source), outline = JSON.parse(s.outline) as Outline[];
+      if (r.section && !outline.some((o) => o.anchor === r.section)) throw new Refused(`Source ${s.id} has no section ${r.section}. read_source shows its sections.`);
+    }
   }
   private waiting(session: Row) {
     return this.app.db.get("SELECT * FROM questions WHERE session_id=? AND state='answered' ORDER BY id DESC LIMIT 1", session.id);
   }
 
-  grade_answer(_: Turn, a: Args, topic: Row, session: Row): ToolResult {
+  grade_answer(turn: Turn, a: Args, topic: Row, session: Row): ToolResult {
     const { db } = this.app;
     const q = this.waiting(session);
     if (!q) throw new Refused("No answer is waiting to be graded.");
@@ -268,13 +309,13 @@ export class TutorTools {
     const due = dueLines(db, topic);
     if (due) lines.push(`Due for review:\n${due}`);
     else if (session.mode === "review") lines.push("Nothing else is due. Say in one sentence how the review went, and go on with a question on the focus skill.");
-    lines.push(...this.ahead(topic, asked));
+    lines.push(...this.ahead(topic, asked, turn.chat));
     return ok(lines.join("\n"));
   }
   /** Where the plan goes from here, once something is done. */
-  private ahead(topic: Row, asked: number[]): string[] {
+  private ahead(topic: Row, asked: number[], chat: number): string[] {
     const { db } = this.app, out: string[] = [], skills = skillsOf(db, topic.id);
-    const t = db.get("SELECT * FROM topics WHERE id=?", topic.id)!;
+    const t = topicIn(db, topic.id, chat)!;
     if (!asked.some((id) => id === t.focus_skill) || skills.some((s) => s.id === t.focus_skill && s.level < t.target)) return out;
     const unit = unitsOf(db, t.id).find((u) => u.id === skills.find((s) => s.id === t.focus_skill)?.unit_id), rest = skills.filter((s) => s.unit_id === unit?.id && s.level < t.target), next = nextSkill(db, t);
     if (unit && !rest.length && !unit.journal) out.push(`Every skill of unit ${unit.id} "${unit.title}" is at the target now. Write its journal with unit_note before you go on.`);
@@ -298,6 +339,7 @@ export class TutorTools {
       aided: q.aided, open_book: q.opened_book, confidence: q.confidence, quote, note, level_before: s.level, level_after: next.level, state_before: JSON.stringify(stateOf(s)), created_at: at.toISOString(),
     });
     db.update("skills", skill, { level: next.level, held: next.held ? 1 : 0, step: next.step, due_at: next.dueAt });
+    if (verdict === "correct" && !check.aided && !check.openBook && q.purpose !== "diagnostic") this.credit(topic.id, skill, at);
     const v = skillView(db, { ...s, level: next.level, held: next.held, due_at: next.dueAt }, topic.target, at);
     const moved = next.level > s.level ? `rose from level ${s.level} to ${next.level}` : next.level < s.level ? `fell from level ${s.level} to ${next.level}` : `stays at level ${next.level}`;
     let line = `Skill ${skill} "${s.title}" ${moved} (${LEVELS[next.level]}).`;
@@ -310,6 +352,15 @@ export class TutorTools {
     else if (q.purpose === "review" && (check.aided || check.openBook) && this.read(topic)) line += " The learner had a source in front of them shortly before, so this doesn't show that it held, and the skill stays due. Go on with another skill.";
     else if (check.aided) line += " This came after help, so test it again without.";
     return line;
+  }
+
+  /** What a skill builds on was used along with it, so its reviews can wait a little. */
+  private credit(topicId: number, skill: number, at: Date) {
+    const { db } = this.app;
+    for (const [id, depth] of below(needsOf(db, topicId), skill, CREDIT_DEPTH)) {
+      const to = credited(stateOf(db.get("SELECT * FROM skills WHERE id=?", id)!), db.get("SELECT max(created_at) at FROM checks WHERE skill_id=?", id)!.at, depth, at);
+      if (to) db.update("skills", id, { due_at: to });
+    }
   }
 
   regrade(turn: Turn, a: Args, topic: Row, session: Row): ToolResult {
@@ -328,6 +379,7 @@ export class TutorTools {
       db.update("checks", check.id, { verdict: g.verdict, quote: g.quote, note: g.note });
       if (g.verdict === "correct" && q.step_id) showSteps(db, s.id, [q.step_id], answer.id);
       const level = this.replay(s.id, check.id);
+      if (g.verdict !== check.verdict) db.run("UPDATE runs SET overturned=1 WHERE question_id=?", q.id);
       turn.cards.push({ type: "regraded", skill: s.title, before: check.verdict, after: g.verdict, note: g.note });
       return `Skill ${s.id} "${s.title}": ${check.verdict} became ${g.verdict}. It is at level ${level} now (${LEVELS[level]}).`;
     }));
@@ -351,7 +403,7 @@ export class TutorTools {
     return s.level;
   }
 
-  ask_question(turn: Turn, a: Args, topic: Row, session: Row): ToolResult {
+  async ask_question(turn: Turn, a: Args, topic: Row, session: Row): Promise<ToolResult> {
     const { db } = this.app;
     if (this.waiting(session)) throw new Refused("The learner's last answer isn't graded yet. Call grade_answer first.");
     const ids = [...new Set(a.skills as number[])];
@@ -374,23 +426,34 @@ export class TutorTools {
     const main = skills[0], due = isDue({ dueAt: main.due_at }, new Date());
     const testing = session.mode === "assessment" || session.mode === "diagnostic";
     const purpose: Purpose = testing ? session.mode : due ? "review" : "learn";
-    db.run("UPDATE questions SET state='dropped' WHERE topic_id=? AND state='open'", topic.id);
+    // The rule that the learner does the thinking is easy to break without noticing: with the answer in the sentence before the question.
+    let given = false;
+    if (!turn.told && !a.hint_given && this.app.jev.on && (await this.app.jev.leaks(turn.said(), a.question))) {
+      if (turn.done) throw new Refused("Your turn is over.");
+      if (!turn.warned) {
+        turn.warned = true;
+        turn.unsay();
+        throw new Refused("What you wrote already contains the answer to your question. Your text of this turn was taken back and the learner doesn't see it. Write a reaction that leaves the thinking to them, and ask again. If you want to help on purpose, set hint_given; if you want to explain, call record_telling first.");
+      }
+      given = true;
+    }
+    dropOpen(db, topic.id, turn.chat);
     turn.questionId = db.insert("questions", {
       topic_id: topic.id, session_id: session.id, skills: JSON.stringify(ids), purpose, kind: a.kind, prompt: a.question.trim(), format: a.format, step_id: step?.id ?? null,
-      aided: !testing && (a.hint_given || this.helped(topic, session, ids) || (due && this.read(topic))) ? 1 : 0, created_at: now(),
+      aided: !testing && (given || a.hint_given || this.helped(topic, session, ids) || (due && this.read(topic))) ? 1 : 0, created_at: now(),
     });
-    if (session.mode === "learn" && !due) db.update("topics", topic.id, { focus_skill: main.id });
+    if (session.mode === "learn" && !due) setFocus(db, topic.id, turn.chat, main.id);
     turn.done = true;
     return ok("The question is on the learner's screen. Your turn is over: write nothing more.");
   }
   private read(topic: Row): boolean { return justRead(this.app.db.get("SELECT read_at FROM topics WHERE id=?", topic.id)!.read_at, new Date()); }
-  /** Did a miss or an explanation in this session come just before? */
+  /** Did a miss or an explanation come just before, here or in another chat of the topic? */
   private helped(topic: Row, session: Row, ids: number[]): boolean {
-    const { db } = this.app;
+    const { db } = this.app, open = "session_id IN (SELECT id FROM sessions WHERE topic_id=? AND (id=? OR state='open'))";
     return ids.some((id) => {
-      const last = db.get("SELECT verdict FROM checks WHERE skill_id=? AND session_id=? AND purpose<>'diagnostic' ORDER BY id DESC LIMIT 1", id, session.id);
+      const last = db.get(`SELECT verdict FROM checks WHERE skill_id=? AND ${open} AND purpose<>'diagnostic' ORDER BY id DESC LIMIT 1`, id, topic.id, session.id);
       if (last && last.verdict !== "correct") return true;
-      const told = db.get("SELECT after_answer FROM tellings WHERE skill_id=? AND session_id=? ORDER BY id DESC LIMIT 1", id, session.id);
+      const told = db.get(`SELECT after_answer FROM tellings WHERE skill_id=? AND ${open} ORDER BY id DESC LIMIT 1`, id, topic.id, session.id);
       return !!told && db.get("SELECT count(*) n FROM messages WHERE topic_id=? AND role='learner' AND kind='answer' AND id>?", topic.id, told.after_answer)!.n < ANSWERS_AFTER_TELLING;
     });
   }
@@ -402,6 +465,7 @@ export class TutorTools {
     const misses = missesOf(this.app.db, s.id);
     if (a.reason === "two_misses" && misses < MISSES_BEFORE_TELLING) throw new Refused(`Only ${misses} miss${misses === 1 ? "" : "es"} in a row on this skill. Ask a narrower question first.`);
     this.told(topic.id, session.id, s.id, a.reason, a.what);
+    turn.told = true;
     turn.cards.push({ type: "told", skill: s.title, reason: a.reason, what: a.what });
     return ok("Recorded. Explain it briefly with the reason behind it. Then ask a question that comes at it from another side. The next answers on this skill count as helped.");
   }
@@ -409,6 +473,8 @@ export class TutorTools {
     const { db } = this.app;
     const last = db.get("SELECT max(id) id FROM messages WHERE topic_id=?", topicId)?.id ?? 0;
     db.insert("tellings", { topic_id: topicId, skill_id: skill, session_id: sessionId, reason, what, after_answer: last, created_at: now() });
+    // Said in one chat, it helps with a question on the same skill that waits in another.
+    db.run("UPDATE questions SET aided=1 WHERE topic_id=? AND session_id<>? AND state='open' AND purpose IN ('learn','review') AND EXISTS (SELECT 1 FROM json_each(skills) WHERE value=?)", topicId, sessionId, skill);
   }
 
   misconception(turn: Turn, a: Args, topic: Row): ToolResult {
@@ -445,9 +511,10 @@ export class TutorTools {
     if (session.mode === "assessment") throw new Refused("The plan can't change during the assessment.");
     const unit = this.unit(topic, a.unit);
     concrete(a.skills);
+    this.readable(topic, a.reading);
     saveUnit(db, topic.id, unit.id, a as { skills: [] }, "agent");
     turn.cards.push({ type: "unit", title: a.title ?? unit.title, skills: a.skills.length });
-    return ok(`Saved.\n${unitText(db, db.get("SELECT * FROM topics WHERE id=?", topic.id)!, this.unit(topic, unit.id))}`);
+    return ok(`Saved.\n${unitText(db, topicIn(db, topic.id, turn.chat)!, this.unit(topic, unit.id))}`);
   }
   look_at_plan(_: Turn, a: Args, topic: Row): ToolResult {
     return ok(a.unit ? unitText(this.app.db, topic, this.unit(topic, a.unit)) : planText(this.app.db, topic));
@@ -528,9 +595,9 @@ export class TutorTools {
     return ok(notes.join("\n"));
   }
 
-  set_focus(_: Turn, a: Args, topic: Row): ToolResult {
+  set_focus(turn: Turn, a: Args, topic: Row): ToolResult {
     const s = this.skill(topic, a.skill);
-    this.app.db.update("topics", topic.id, { focus_skill: s.id });
+    setFocus(this.app.db, topic.id, turn.chat, s.id);
     return ok(`The focus is now "${s.title}".`);
   }
 
@@ -544,11 +611,40 @@ export class TutorTools {
     if (s.kind === "video") return ok(`This is a video, "${s.title}" by ${s.byline}. Its content isn't available as text, so ask the learner what it says.`);
     const outline = JSON.parse(s.outline) as Outline[];
     const list = outline.map((o) => `${o.anchor} ${"  ".repeat(Math.max(0, o.depth - 1))}${inert(o.heading)}`).join("\n");
-    if (!a.section && outline.length > 1) return ok(`"${inert(s.title)}", ${s.words} words. Sections:\n${list.slice(0, 8000)}`);
+    if (!s.words) return ok(`"${inert(s.title)}" is a scan without text, so only the learner can read it. Ask them what it says, or for a photo of the page.`);
+    if (!a.section && outline.length > 1) return ok(`"${inert(s.title)}", ${s.words} words. Sections:\n${list.length > 9000 ? `${inert(outline.filter((o) => o.depth <= 2 && !/^Page \d+$/.test(o.heading)).map((o) => `${o.anchor} ${o.heading}`).join("\n")).slice(0, 9000)}\n${s.kind === "pdf" ? "Every page has its own section, p1, p2 and so on." : "Only the larger ones are listed; search_library finds the others."}` : list}`);
     const anchor = a.section ?? outline[0]?.anchor ?? "s0", text = sectionText(db, s.id, anchor);
     if (!text) throw new Refused(outline.some((o) => o.anchor === anchor) ? "That section has no text of its own. Take one below it." : `There is no section ${anchor}. Sections:\n${list.slice(0, 4000)}`);
+    const marks = marksOf(db, s.id).filter((m) => m.anchor === anchor).slice(-20).map((m) => `- ${m.by === "tutor" ? "a tutor" : "the learner"} at "${m.quote.replace(/\s+/g, " ").slice(0, 160)}"${m.note ? `: ${m.note.slice(0, 400)}` : ""}`);
     const cut = text.length > 14000 ? text.slice(0, 14000) + "\n[cut here; search_library finds the rest]" : text;
-    return ok(`<source id="${s.id}" title="${inert(s.title)}" section="${anchor}">\n${inert(cut)}\n</source>`);
+    return ok(`<source id="${s.id}" title="${inert(s.title)}" section="${anchor}">\n${inert(cut)}\n</source>${marks.length ? `\nMarked in this section:\n${inert(marks.join("\n"))}` : ""}`);
+  }
+  annotate(turn: Turn, a: Args, topic: Row, session: Row): ToolResult {
+    const { db } = this.app;
+    if (session.mode === "assessment" || session.mode === "diagnostic") throw new Refused(`Not during the ${session.mode}.`);
+    const s = this.source(topic, a.source), text = sectionText(db, s.id, a.section);
+    if (!text) throw new Refused(`Source ${s.id} has no text in section ${a.section}. read_source shows its sections.`);
+    if (!locate(text, a.quote)) throw new Refused("These words don't stand in that section. Copy them exactly from read_source.");
+    if (turn.cards.filter((c) => c.type === "margin").length >= 6) throw new Refused("Six remarks are enough for one reading. More would do the reading for them.");
+    addMark(db, s, { anchor: a.section, quote: a.quote.trim(), colour: "blue", note: a.note.trim(), by: "tutor" });
+    turn.cards.push({ type: "margin", sourceId: s.id, anchor: a.section, title: s.title, note: a.note.trim() });
+    return ok("Written into the margin. The learner sees it when they read there.");
+  }
+  request_book(turn: Turn, a: Args, topic: Row): ToolResult {
+    const { db } = this.app, title = a.title.trim() as string, had = wantsOf(db, topic.id), same = had.find((w) => w.title.toLowerCase() === title.toLowerCase());
+    if (same) throw new Refused(same.state === "got" ? `The learner has it already: source ${same.source_id}.` : same.state === "declined" ? "They can't get this one. Do without it." : "You have asked for it already.");
+    if (had.filter((w) => w.state === "open").length >= 4) throw new Refused("Four books are asked for already. Wait for those.");
+    const id = db.insert("wants", { topic_id: topic.id, title, author: a.author.trim(), edition: a.edition.trim(), why: a.why.trim(), created_at: now(), updated_at: now() });
+    turn.cards.push({ type: "book", id, title, author: a.author, why: a.why });
+    return ok("The learner sees the request with a button to upload it. Go on without it for now.");
+  }
+  follow_book(turn: Turn, a: Args, topic: Row, session: Row): ToolResult {
+    if (session.mode === "assessment") throw new Refused("Not during the assessment.");
+    const s = this.source(topic, a.source);
+    if (factsOf(topic).books?.includes(s.id)) throw new Refused("The plan follows this book already.");
+    if (s.kind === "video") throw new Refused("A video has no chapters to follow. Work with it here.");
+    if (!turn.cards.some((c) => c.type === "follow" && c.id === s.id)) turn.cards.push({ type: "follow", id: s.id, title: s.title });
+    return ok("They see the choice below your text. Say in one sentence that a planner goes through its chapters once they have chosen, and ask nothing else in this turn.");
   }
   async find_sources(_: Turn, a: Args): Promise<ToolResult> {
     const hits = await (a.where === "arxiv" ? searchArxiv(a.query) : searchWikipedia(a.query, a.language)).catch((e: Error) => { throw new Refused(`The search failed: ${e.message}`); });
@@ -568,7 +664,7 @@ export class TutorTools {
     const s = this.source(topic, a.source);
     const part = a.section ? (JSON.parse(s.outline) as Outline[]).find((o) => o.anchor === a.section) : undefined;
     if (a.section && !part) throw new Refused(`Source ${s.id} has no section ${a.section}. Use read_source to see its sections.`);
-    db.run("UPDATE questions SET state='dropped' WHERE topic_id=? AND state='open'", topic.id);
+    dropOpen(db, topic.id, turn.chat);
     const where = { anchor: part?.anchor ?? "", heading: part?.heading ?? "", purpose: a.purpose as string };
     const id = db.insert("readings", { topic_id: topic.id, source_id: s.id, ...where, skill_id: a.skill ?? null, created_at: now() });
     turn.cards.push({ type: "reading", id, sourceId: s.id, title: s.title, ...where });

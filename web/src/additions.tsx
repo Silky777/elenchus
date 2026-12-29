@@ -102,7 +102,7 @@ export const EXAMPLES = {
 /** One box for every wish. The maker finds out what it takes. */
 /** `start`: opened to write a wish, perhaps with its first words. */
 export function Wish({ topicId, additionId, examples, start, placeholder, onPlain }: { topicId?: number; additionId?: number; examples?: string[]; start?: string; placeholder?: string; onPlain?: () => void }) {
-  const [wish, setWish] = useState(start ?? ""), maker = useStore((s) => s.additions?.maker), choice = useStore((s) => s.app)!.choices.builder;
+  const [wish, setWish] = useState(start ?? ""), maker = useStore((s) => s.additions?.maker), app = useStore((s) => s.app)!;
   const send = () => { if (wish.trim() && !maker?.busy) void attempt(async () => { await post("/api/make", { wish, topicId, additionId }); setWish(""); }); };
   const file = () => attempt(async () => { const r = await post("/api/workshop", { title: "", idea: wish }); setWish(""); go(`/workshop/${r.id}`); });
   return (
@@ -110,7 +110,7 @@ export function Wish({ topicId, additionId, examples, start, placeholder, onPlai
       <Editor field rows={2} autoFocus={start !== undefined} value={wish} onChange={setWish} onSend={send} label="What should be different?" placeholder={placeholder ?? "What should be different? Say it in your own words."} />
       <div className="row wrap"><button className="btn sm go" disabled={!wish.trim() || maker?.busy} onClick={send}>Make it</button>
         {!additionId && !topicId && wish.trim() && <button className="btn sm plain" title="For a change to the app's own code. It is kept as an idea until you have it built." onClick={() => void file()}>File it as an idea</button>}
-        <span className="gap" /><ModelPicker right choice={choice} onPick={(c) => void attempt(() => put("/api/choice/builder", { choice: c }))} /></div>
+        <span className="gap" /><ModelPicker right files choice={app.choices.builder} now={app.auto.builder} onPick={(c) => void attempt(() => put("/api/choice/builder", { choice: c }))} /></div>
       {!wish && !maker?.busy && !maker?.wish && examples && <div className="chips">{examples.map((e) => <button key={e} className="chip" onClick={() => setWish(e)}>{e}</button>)}</div>}
       <Making onDone={onPlain} />
     </div>

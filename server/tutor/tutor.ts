@@ -4,12 +4,15 @@ import type { App, Choice } from "../app.ts";
 import { dataPath, ROOT } from "../config.ts";
 import { now, type Row } from "../db.ts";
 import { PROVIDER_NAME, type AgentProcess, type TurnResult } from "../providers/index.ts";
+import { AUTO, type Picked } from "../roster.ts";
+import { prefsOf } from "../prefs.ts";
 import { Refused } from "../tools.ts";
+import { CALM, leaning, tutorNeed, type Demand, type Moment, type Need } from "../../shared/pick.ts";
 import { syncCards } from "../cards.ts";
 import { additionBy } from "../additions/additions.ts";
 import { brief, turnText } from "./brief.ts";
-import { saveMap, saveUnit, scopeFor, setFacts, type NewSkill, type NewUnit } from "./plan.ts";
-import { openQuestion, openSession, planOpen, readiness, skillsOf, stageReadiness, stagesOf, unitsOf } from "./state.ts";
+import { askingOf, saveMap, saveUnit, scopeFor, setFacts, type NewSkill, type NewUnit } from "./plan.ts";
+import { chatsOf, dropOpen, LESSONS, missesOf, openQuestion, openSession, planOpen, readiness, setFocus, skillsOf, stageReadiness, stagesOf, topicIn, unitsOf } from "./state.ts";
 import { namedSkills, TUTOR_TOOLS, TutorTools, type Turn } from "./tools.ts";
 
 export interface Step { id: string; name: string; detail: string; state: "running" | "done" | "failed" }
@@ -22,6 +25,11 @@ interface Live {
   turns: number;
   /** What the command line tool said it runs, when the account's default was chosen. It says so only at the start. */
   model: string;
+  /** Who teaches in this conversation, and for how many turns in a row less would have done. */
+  picked: Picked | null;
+  calm: number;
+  /** Turns in a row that asked for more care than this conversation takes. */
+  closer: number;
   /** Skills it has been given the numbers of. */
   seen: Set<number>;
   busy: boolean;
@@ -46,8 +54,14 @@ const FRESH_AFTER = 40;
 /** After a break this long, coming back starts a new session. */
 const BREAK = 6 * 3600_000;
 
+/** Lessons are the first chat of a topic. A talk goes where the learner wants. When they teach, the tutor plays someone who doesn't know it yet. */
+export const CHAT_KINDS = ["talk", "teach"] as const;
+export type ChatKind = (typeof CHAT_KINDS)[number];
+/** So many chats of a topic can be open at once. */
+const MOST_CHATS = 24;
+
 export type Act =
-  | { type: "answer"; text: string; images?: string[]; confidence?: string }
+  | { type: "answer"; text: string; images?: string[]; /** Sources that came with it. */ files?: number[]; confidence?: string }
   | { type: "stuck" | "harder" | "easier" | "tell" | "go" | "skip_diagnostic" | "map" }
   | { type: "start"; mode: "learn" | "review" | "assessment"; stage?: number; minutes?: number }
   | { type: "command"; id?: number; text?: string }
@@ -61,43 +75,76 @@ export type Act =
 export class Tutor {
   app: App;
   tools: TutorTools;
-  #live = new Map<number, Live>();
+  /** One conversation for each chat of a topic. */
+  #live = new Map<string, Live>();
   constructor(app: App) { this.app = app; this.tools = new TutorTools(app); }
+  #at(topicId: number, chat: number) { return this.#live.get(`${topicId}/${chat}`); }
 
-  live(topicId: number) {
-    const l = this.#live.get(topicId);
+  live(topicId: number, chat = LESSONS) {
+    const l = this.#at(topicId, chat);
     return l?.busy ? { busy: true, text: l.text, status: l.status, steps: l.steps } : { busy: false, text: "", status: "", steps: [] as Step[] };
   }
   busyCount() { return [...this.#live.values()].filter((l) => l.busy).length; }
+  busyIn(topicId: number) { return [...this.#live].some(([key, l]) => l.busy && key.startsWith(`${topicId}/`)); }
 
   choice(topic: Row): Choice {
     return topic.account_id ? { accountId: topic.account_id, model: topic.model ?? "", effort: topic.effort ?? "" } : this.app.choice("tutor");
   }
 
-  create(o: { title: string; goal?: string; background?: string; target?: number; plan?: boolean; hoursWeek?: number | null }): number {
+  create(o: { title: string; goal?: string; background?: string; target?: number; plan?: boolean; hoursWeek?: number | null; until?: string | null; asking?: unknown }): number {
     const { db } = this.app;
-    const id = db.insert("topics", { title: o.title.trim(), goal: o.goal?.trim() ?? "", background: o.background?.trim() ?? "", target: o.target === 5 ? 5 : 4, plan_state: o.plan ? "drafting" : "none", hours_week: o.hoursWeek || null, created_at: now(), touched_at: now() });
+    const id = db.insert("topics", { title: o.title.trim(), goal: o.goal?.trim() ?? "", background: o.background?.trim() ?? "", target: o.target === 4 ? 4 : 5, plan_state: o.plan ? "drafting" : "none", hours_week: o.hoursWeek || null, until: o.until ?? null, plan: JSON.stringify({ asking: askingOf(o.asking) }), created_at: now(), touched_at: now() });
     db.insert("sessions", { topic_id: id, mode: "diagnostic", started_at: now() });
     return id;
   }
 
-  /** The learner did something. Checks it, writes it down and lets the tutor answer. */
-  act(topicId: number, a: Act) {
-    const { db } = this.app;
-    const topic = db.get("SELECT * FROM topics WHERE id=?", topicId);
+  /** Another chat in the same topic. It shares the plan, the levels and the library with the lessons. */
+  open(topicId: number, o: { kind?: ChatKind; title?: string; skill?: number }): number {
+    const { db } = this.app, topic = db.get("SELECT * FROM topics WHERE id=?", topicId);
     if (!topic) throw new Refused("This topic doesn't exist.");
-    if (this.#live.get(topicId)?.busy) throw new Refused("The tutor is still answering.");
+    if (planOpen(topic) || !skillsOf(db, topicId).length) throw new Refused("Begin with the lessons. Other chats open once there is something to talk about.");
+    if (chatsOf(db, topicId).filter((c) => c.state === "open").length >= MOST_CHATS) throw new Refused("That is a lot of open chats. Close one first.");
+    const skill = o.skill ? skillsOf(db, topicId).find((s) => s.id === o.skill) : undefined;
+    if (o.skill && !skill) throw new Refused("This skill isn't in the plan any more.");
+    const title = (o.title ?? "").trim() || (o.kind === "teach" && skill ? `Teaching: ${skill.title}` : "");
+    const id = db.insert("chats", { topic_id: topicId, kind: o.kind ?? "talk", title: title.slice(0, 120), focus_skill: skill?.id ?? topic.focus_skill, created_at: now(), touched_at: now() });
+    this.#begin(topicId, "learn", undefined, id);
+    this.app.topicChanged(topicId);
+    this.app.emit({ type: "topics" });
+    return id;
+  }
+  /** What was said stays and can be opened again. A chat in which nothing was said goes. */
+  close(topicId: number, chat: number) {
+    const { db } = this.app;
+    if (this.#at(topicId, chat)?.busy) throw new Refused("The tutor is still answering. Stop it first.");
+    this.drop(topicId, chat);
+    if (db.get("SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id WHERE s.topic_id=? AND s.chat_id=? LIMIT 1", topicId, chat)) { dropOpen(db, topicId, chat); db.update("chats", chat, { state: "closed" }); }
+    else db.tx(() => { db.run("DELETE FROM sessions WHERE topic_id=? AND chat_id=?", topicId, chat); db.run("DELETE FROM chats WHERE id=?", chat); });
+    this.app.topicChanged(topicId);
+    this.app.emit({ type: "topics" });
+  }
+
+  /** The learner did something. Checks it, writes it down and lets the tutor answer. */
+  act(topicId: number, a: Act, chat = LESSONS) {
+    const { db } = this.app;
+    const topic = topicIn(db, topicId, chat);
+    if (!topic) throw new Refused("This topic doesn't exist.");
+    if (this.#at(topicId, chat)?.busy) throw new Refused("The tutor is still answering.");
 
     if (planOpen(topic)) throw new Refused("The learning plan comes first. Look it over, and start when it fits.");
+    const room = chat ? db.get("SELECT * FROM chats WHERE id=? AND topic_id=?", chat, topicId) : undefined;
+    if (chat && !room) throw new Refused("This chat doesn't exist any more.");
+    if (chat && openSession(db, topicId)?.mode === "assessment") throw new Refused("Finish the assessment first. Nothing else is open until then.");
+    if (chat && ["start", "skip_diagnostic", "finish"].includes(a.type)) throw new Refused("That belongs to the lessons.");
 
-    const session = this.#session(topic, a);
+    const session = this.#session(topic, a, chat);
     if (a.type === "finish" && !db.get("SELECT 1 FROM messages WHERE session_id=? AND kind='answer'", session.id)) {
       // Nothing happened, so there is nothing to hand over.
-      this.#leave(topicId, session);
+      this.#leave(topicId, session, chat);
       this.app.topicChanged(topicId);
       return;
     }
-    const open = openQuestion(db, topicId);
+    const open = openQuestion(db, topicId, chat);
     const q = open?.state === "open" ? open : undefined;
     const testing = session.mode === "assessment";
     const pending: Row = { type: a.type };
@@ -107,9 +154,9 @@ export class Tutor {
     db.tx(() => {
       switch (a.type) {
         case "answer": {
-          const text = a.text.trim(), images = a.images ?? [];
-          if (!text && !images.length) throw new Refused("Write something first.");
-          pending.messageId = say("answer", text, { images, confidence: a.confidence, questionId: q?.id });
+          const text = a.text.trim(), images = a.images ?? [], files = (a.files ?? []).filter((f) => db.get("SELECT 1 FROM sources WHERE id=? AND topic_id=?", f, topicId)).slice(0, 12);
+          if (!text && !images.length && !files.length) throw new Refused("Write something first.");
+          pending.messageId = say("answer", text, { images, ...(files.length ? { files: files.map((id) => ({ id, title: db.get("SELECT title FROM sources WHERE id=?", id)!.title })) } : {}), confidence: a.confidence, questionId: q?.id });
           if (q) {
             db.update("questions", q.id, { state: "answered", answer_id: pending.messageId, confidence: a.confidence ?? null });
             pending.questionId = q.id;
@@ -170,7 +217,7 @@ export class Tutor {
           const u = unitsOf(db, topicId).find((x) => x.id === a.unitId), first = skillsOf(db, topicId).filter((s) => s.unit_id === a.unitId).sort((x, y) => Number(x.level >= topic.target) - Number(y.level >= topic.target))[0];
           if (!u || !first) throw new Refused("This unit has no skills yet.");
           if (q) { db.update("questions", q.id, { state: "dropped" }); pending.questionId = q.id; }
-          db.update("topics", topicId, { focus_skill: first.id });
+          setFocus(db, topicId, chat, first.id);
           Object.assign(pending, { unitId: u.id, test: !!a.test });
           say("unit", a.test ? `Test me on “${u.title}”. I think I know it.` : `Let's work on “${u.title}”.`);
           break;
@@ -209,15 +256,18 @@ export class Tutor {
           break;
       }
       db.update("sessions", session.id, { pending: JSON.stringify(pending) });
-      db.update("topics", topicId, { touched_at: now(), draft: "" });
+      db.update("topics", topicId, { touched_at: now(), ...(chat ? {} : { draft: "" }) });
+      // A chat is called after what it began with, until the learner gives it a name.
+      if (room) db.update("chats", chat, { state: "open", touched_at: now(), draft: "", ...(room.title ? {} : { title: nameOf(db.get("SELECT text, data FROM messages WHERE session_id=? AND role='learner' ORDER BY id LIMIT 1", session.id)) }) });
     });
-    void this.#run(topicId, session.id, pending);
+    void this.#run(topicId, chat, session.id, pending);
   }
 
   /** The session an act belongs to. Starts one when there is none, or when the last one was long ago. */
-  #session(topic: Row, a: Act): Row {
+  #session(topic: Row, a: Act, chat: number): Row {
     const { db } = this.app;
-    const session = openSession(db, topic.id);
+    const session = openSession(db, topic.id, chat);
+    if (chat) return session ?? this.#begin(topic.id, "learn", undefined, chat);
     if (a.type === "start") {
       if (session?.mode === "diagnostic" || session?.mode === "assessment") throw new Refused(`Finish the ${session.mode} first.`);
       if (a.mode === "assessment") {
@@ -226,36 +276,39 @@ export class Tutor {
         const r = stage ? stageReadiness(db, topic, stage.id) : readiness(db, topic);
         if (!r.ready) throw new Refused(`The ${stage ? "checkpoint" : "assessment"} isn't open yet: ${r.left.join(", ")}.`);
       }
-      if (session) this.#leave(topic.id, session);
+      if (a.mode === "assessment" && chatsOf(db, topic.id).some((c) => this.#at(topic.id, c.id)?.busy)) throw new Refused("The tutor is still answering in another chat.");
+      if (session) this.#leave(topic.id, session, chat);
       const begun = this.#begin(topic.id, a.mode, a.minutes);
       if (begun.mode === "assessment") db.update("sessions", begun.id, { stage_id: a.stage ?? null, scope: JSON.stringify(scopeFor(db, topic.id, a.stage ?? null)) });
       return db.get("SELECT * FROM sessions WHERE id=?", begun.id)!;
     }
     if (!session) return this.#begin(topic.id, "learn");
-    const last = db.get("SELECT max(created_at) at FROM messages WHERE topic_id=?", topic.id)?.at;
+    const last = db.get("SELECT max(created_at) at FROM messages WHERE session_id=?", session.id)?.at;
     const back = a.type === "go" && !session.pending && session.mode !== "diagnostic" && session.mode !== "assessment" && last && Date.now() - Date.parse(last) > BREAK;
     if (!back) return session;
-    this.#leave(topic.id, session);
+    this.#leave(topic.id, session, chat);
     return this.#begin(topic.id, "learn");
   }
-  #begin(topicId: number, mode: string, minutes?: number): Row {
+  #begin(topicId: number, mode: string, minutes?: number, chat = LESSONS): Row {
     const { db } = this.app;
     // A diagnostic that was closed before it placed anything comes first again.
-    if (!db.get("SELECT 1 FROM sessions WHERE topic_id=? AND mode<>'diagnostic'", topicId)) mode = "diagnostic";
-    db.run("UPDATE questions SET state='dropped' WHERE topic_id=? AND state='open'", topicId);
+    if (!chat && !db.get("SELECT 1 FROM sessions WHERE topic_id=? AND mode<>'diagnostic' AND chat_id IS NULL", topicId)) mode = "diagnostic";
+    dropOpen(db, topicId, chat);
     db.event("session", topicId, mode);
-    return db.get("SELECT * FROM sessions WHERE id=?", db.insert("sessions", { topic_id: topicId, mode, started_at: now(), minutes: Number(minutes) > 0 ? Math.min(600, Math.round(Number(minutes))) : null }))!;
+    return db.get("SELECT * FROM sessions WHERE id=?", db.insert("sessions", { topic_id: topicId, mode, chat_id: chat || null, started_at: now(), minutes: Number(minutes) > 0 ? Math.min(600, Math.round(Number(minutes))) : null }))!;
   }
-  #leave(topicId: number, session: Row) {
+  #leave(topicId: number, session: Row, chat: number) {
     const last = this.app.db.get("SELECT max(created_at) at FROM messages WHERE session_id=?", session.id)?.at;
     this.app.db.update("sessions", session.id, { state: "closed", ended_at: last ?? now(), pending: null });
-    this.drop(topicId);
+    // A question nobody will answer any more would keep the sources covered.
+    dropOpen(this.app.db, topicId, chat);
+    this.drop(topicId, chat);
   }
 
-  stop(topicId: number) { this.#live.get(topicId)?.agent?.interrupt(); }
+  stop(topicId: number, chat = LESSONS) { this.#at(topicId, chat)?.agent?.interrupt(); }
   /** The learner sent it too early. Works until the tutor has graded it. */
-  takeBack(topicId: number) {
-    const live = this.#live.get(topicId);
+  takeBack(topicId: number, chat = LESSONS) {
+    const live = this.#at(topicId, chat);
     if (!live?.busy) throw new Refused("The tutor has answered already.");
     return live.takeBack();
   }
@@ -268,7 +321,8 @@ export class Tutor {
     change();
     this.app.topicChanged(topicId);
     this.app.emit({ type: "topics" });
-    const q = openQuestion(db, topicId), skills = skillsOf(db, topicId), live = this.#live.get(topicId);
+    for (const c of chatsOf(db, topicId)) { const l = this.#at(topicId, c.id); if (l) l.key = ""; }
+    const q = openQuestion(db, topicId), skills = skillsOf(db, topicId), live = this.#at(topicId, LESSONS);
     const fits = q?.state === "open" && (JSON.parse(q.skills) as number[]).every((id) => skills.some((s) => s.id === id));
     // Without a question to lose, the tutor hears about it with the next turn.
     if (q?.state === "open" && !fits && !live?.busy && openSession(db, topicId)) this.act(topicId, { type: "map" });
@@ -286,35 +340,66 @@ export class Tutor {
     if (old) this.app.topicChanged(topicId); // it was being learned before it had a plan
     else this.act(topicId, { type: "go" });
   }
-  /** Ends the conversation with the command line tool. The topic itself loses nothing. */
-  drop(topicId: number) {
-    const l = this.#live.get(topicId);
-    if (!l || l.busy) return;
-    if (l.idle) clearTimeout(l.idle);
-    l.agent?.close();
-    this.#live.delete(topicId);
+  /** Ends the conversations with the command line tools, of one chat or of all. The topic itself loses nothing. */
+  drop(topicId: number, chat?: number) {
+    for (const [key, l] of [...this.#live]) {
+      if (chat === undefined ? !key.startsWith(`${topicId}/`) : key !== `${topicId}/${chat}`) continue;
+      if (l.busy) continue;
+      if (l.idle) clearTimeout(l.idle);
+      l.agent?.close();
+      this.#live.delete(key);
+    }
   }
 
-  async #run(topicId: number, sessionId: number, act: Row) {
-    const { db } = this.app;
-    let live = this.#live.get(topicId)!;
-    if (!live) this.#live.set(topicId, (live = { agent: null, key: "", sessionId, turns: 0, model: "", seen: new Set(), busy: false, text: "", status: "", steps: [], turn: null, finish: () => {}, unsay: () => {}, takeBack: () => { throw new Refused("Wait a moment."); }, settled: Promise.resolve(), idle: null }));
+  /** What this turn demands of a model. */
+  async #need(topic: Row, session: Row, act: Row): Promise<Need> {
+    const { db } = this.app, q = act.questionId ? db.get("SELECT * FROM questions WHERE id=?", act.questionId) : undefined, skill = (q ? JSON.parse(q.skills)[0] : null) ?? topic.focus_skill;
+    const said = act.messageId ? db.get("SELECT text, data FROM messages WHERE id=?", act.messageId) : undefined;
+    const need = tutorNeed({
+      mode: session.mode as Moment["mode"], act: act.type, demand: (db.get("SELECT u.demand FROM units u JOIN skills s ON s.unit_id=u.id WHERE s.id=?", skill)?.demand ?? 2) as Demand, mapped: skillsOf(db, topic.id).length > 0,
+      misses: skill ? missesOf(db, skill) : 0, length: said?.text.length ?? 0, images: said ? (JSON.parse(said.data).images?.length ?? 0) : 0,
+    });
+    // A short look at the answer itself, where nothing else has asked for more yet.
+    if (q && act.type === "answer" && need.care < 2 && said!.text.length > 160 && this.app.jev.on && (await this.app.jev.demanding(q.prompt, said!.text))) return { ...need, power: Math.max(3, need.power) as 3, care: 2, why: "This answer takes care to judge" };
+    return need;
+  }
+
+  async #run(topicId: number, chat: number, sessionId: number, act: Row) {
+    const { db, roster } = this.app;
+    let live = this.#at(topicId, chat)!;
+    if (!live) this.#live.set(`${topicId}/${chat}`, (live = { agent: null, key: "", sessionId, turns: 0, model: "", picked: null, calm: 0, closer: 0, seen: new Set(), busy: false, text: "", status: "", steps: [], turn: null, finish: () => {}, unsay: () => {}, takeBack: () => { throw new Refused("Wait a moment."); }, settled: Promise.resolve(), idle: null }));
     if (live.idle) clearTimeout(live.idle);
     Object.assign(live, { busy: true, text: "", status: "Starting", steps: [] });
     this.app.topicChanged(topicId);
     this.app.emit({ type: "topics" });
 
-    const topic = db.get("SELECT * FROM topics WHERE id=?", topicId)!;
-    const choice = this.choice(topic), account = this.app.account(choice.accountId);
-    let model = choice.model, released = false;
-    const turn: Turn = { topicId, sessionId, questionId: null, done: false, cards: [], seen: live.seen };
+    const topic = topicIn(db, topicId, chat)!;
+    const wanted = this.choice(topic), images: string[] = act.messageId ? (JSON.parse(db.get("SELECT data FROM messages WHERE id=?", act.messageId)?.data ?? "{}").images ?? []) : [];
+    let picked = roster.pick(wanted, { power: 3, care: 2, why: "" }), model = "", released = false, shownAt = 0, refused = 0;
+    const turn: Turn = { topicId, sessionId, chat, questionId: null, done: false, cards: [], seen: live.seen, said: () => live.text, unsay: () => live.unsay(), told: act.type === "tell", warned: false };
     const session = () => db.get("SELECT * FROM sessions WHERE id=?", sessionId)!;
-    const send = (e: Row) => this.app.emit({ type: "live", topicId, ...e });
+    const send = (e: Row) => this.app.emit({ type: "live", topicId, chat, ...e });
     const over = () => {
       released = true;
+      shownAt = Date.now();
       live.busy = false;
       this.app.topicChanged(topicId);
       this.app.emit({ type: "topics" });
+    };
+
+    /** A running conversation goes on with the same model, unless this turn needs more or the last ones all needed less. */
+    const settle = (need: Need, failed: string[]): Picked => {
+      const was = live.picked, n = leaning(need, prefsOf(db).lean);
+      const going = wanted.accountId === AUTO && was?.auto && !failed.length && act.type !== "contest" && live.agent?.alive && live.sessionId === sessionId && live.turns < FRESH_AFTER;
+      if (going) {
+        live.calm = n.power < was.power ? live.calm + 1 : 0;
+        live.closer = n.care > was.care ? live.closer + 1 : 0;
+        const same = roster.candidates({ images: images.length > 0 }).find((c) => c.accountId === was.choice.accountId && c.model === was.choice.model);
+        if (same && same.strain < 1 && n.power <= was.power && (n.care <= was.care || (!n.counts && live.closer < 2)) && live.calm < CALM) return { ...was, why: n.power === was.power ? need.why : was.why };
+      }
+      live.calm = live.closer = 0;
+      const last = was?.auto ? { accountId: was.account.id, provider: was.account.provider, model: was.choice.model } : null;
+      return roster.pick(wanted, need, { last, not: act.type === "contest" ? roster.judge(act.contested) : null, failed, images: images.length > 0 });
     };
 
     /** Shows the reply. The learner can go on while the command line tool finishes. */
@@ -326,14 +411,14 @@ export class Tutor {
       if (live.text.trim() || turn.questionId || turn.cards.length)
         db.insert("messages", {
           topic_id: topicId, session_id: sessionId, role: "tutor", kind: "say", text: live.text.trim(), created_at: now(),
-          data: JSON.stringify({ questionId: turn.questionId, cards: turn.cards, steps: live.steps, provider: account.provider, account: account.name, model }),
+          data: JSON.stringify({ questionId: turn.questionId, cards: turn.cards, steps: live.steps, provider: picked.account.provider, account: picked.account.name, model, effort: picked.choice.effort, auto: picked.auto, why: picked.why }),
         });
       db.update("sessions", sessionId, { pending: null });
       over();
     };
 
     const say = async (text: string, images: string[] = []): Promise<TurnResult> => {
-      const key = JSON.stringify([account.id, choice.model, choice.effort]);
+      const { choice } = picked, key = JSON.stringify([choice.accountId, choice.model, choice.effort]);
       let opening = "";
       if (!live.agent?.alive || live.key !== key || live.sessionId !== sessionId || live.turns >= FRESH_AFTER) {
         live.agent?.close();
@@ -347,6 +432,7 @@ export class Tutor {
               const t = live.turn;
               if (!t) throw new Refused("No turn is running.");
               const r = await this.tools.call(t, tool, args).catch((e) => {
+                refused++;
                 if (e instanceof Refused) for (const n of namedSkills(e.message)) live.seen.add(n);
                 // A grade that doesn't hold was the ground for what it has written so far.
                 if (tool.name === "grade_answer" && e instanceof Refused && live.text.trim()) {
@@ -393,7 +479,7 @@ export class Tutor {
         db.update("questions", q.id, { state: "open", answer_id: null, confidence: null });
         db.run("DELETE FROM messages WHERE id=?", m.id);
         db.update("sessions", sessionId, { pending: null });
-        db.update("topics", topicId, { draft: m.text });
+        if (chat) db.update("chats", chat, { draft: m.text }); else db.update("topics", topicId, { draft: m.text });
       });
       // The conversation with the tool has the answer in it, so it ends here and the next one begins from a new brief.
       live.turn = null;
@@ -406,23 +492,46 @@ export class Tutor {
     };
 
     let r: TurnResult;
-    try {
-      await live.settled;
-      if (released) return;
-      live.turn = turn;
-      live.finish = release;
-      live.unsay = () => { if (!released && live.text) { live.text = ""; send({ text: "" }); } };
-      const images = act.messageId ? (JSON.parse(db.get("SELECT data FROM messages WHERE id=?", act.messageId)?.data ?? "{}").images ?? []) : [];
-      const work = say(turnText(db, topic, session(), act), images);
-      live.settled = work.catch(() => {});
-      r = await work;
-      if (r.ok && !turn.done && !released && act.type !== "finish") {
-        // A turn without a question leaves the learner with nothing to do.
-        const again = say("<app>\nYour turn ended without a question. Call ask_question now with exactly one question. Write no other text.\n</app>");
-        live.settled = again.catch(() => {});
-        r = await again;
-      }
-    } catch (e) { r = { ok: false, kind: "error", message: e instanceof Error ? e.message : String(e), text: "" }; }
+    const failed: string[] = [];
+    for (;;) {
+      let run = 0, from = Date.now();
+      refused = 0;
+      try {
+        await live.settled;
+        if (released) return;
+        live.turn = turn;
+        live.finish = release;
+        live.unsay = () => { if (!released && live.text) { live.text = ""; send({ text: "" }); } };
+        picked = settle(await this.#need(topic, session(), act), failed);
+        if (released) return;
+        if (picked.choice.model !== live.picked?.choice.model || !live.agent?.alive) model = picked.choice.model;
+        live.picked = picked;
+        run = roster.begin("tutor", topicId, picked);
+        from = Date.now();
+        const work = say(turnText(db, topicIn(db, topicId, chat)!, session(), act), images);
+        live.settled = work.catch(() => {});
+        r = await work;
+        // In the lessons a turn without a question leaves the learner with nothing to do. In a chat of their own they lead.
+        if (r.ok && !turn.done && !released && act.type !== "finish" && !chat) {
+          const again = say("<app>\nYour turn ended without a question. Call ask_question now with exactly one question. Write no other text.\n</app>");
+          live.settled = again.catch(() => {});
+          r = await again;
+        }
+      } catch (e) { r = { ok: false, kind: "error", message: e instanceof Error ? e.message : String(e), text: "" }; }
+      if (run) roster.end(run, { ok: r.ok, reason: r.ok ? "" : r.kind, seconds: ((shownAt || Date.now()) - from) / 1000, refused, questionId: act.type === "answer" ? act.questionId ?? null : null, model });
+      if (r.ok || released || r.kind === "stopped") break;
+      roster.failed(picked, r.kind, r.message);
+      failed.push(`${picked.choice.accountId} ${picked.choice.model}`);
+      if (!picked.auto || failed.length > 2 || !roster.spare({ failed, images: images.length > 0 })) break;
+      // Someone else takes over. What is written down stays, what was only said is said again.
+      db.event("failure", topicId, `${picked.account.provider} ${r.kind}: ${r.message}`);
+      live.agent?.close();
+      live.agent = null;
+      live.unsay();
+      Object.assign(live, { steps: [], status: "Another model takes over" });
+      send({ steps: [], status: live.status });
+    }
+    const account = picked.account;
 
     if (act.type === "finish" && r.ok && session().state === "open")
       db.update("sessions", sessionId, { state: "closed", ended_at: now(), handoff: live.text.trim() });
@@ -440,7 +549,13 @@ export class Tutor {
     }
     if (live.busy) return; // The learner was quicker, and the next turn already runs.
     if (live.idle) clearTimeout(live.idle);
-    if (session().state !== "open") this.drop(topicId);
-    else live.idle = setTimeout(() => this.drop(topicId), IDLE).unref();
+    if (session().state !== "open") this.drop(topicId, chat);
+    else live.idle = setTimeout(() => this.drop(topicId, chat), IDLE).unref();
   }
+}
+
+/** The first words that were said, as the name of a chat. */
+function nameOf(m: Row | undefined): string {
+  const text = String(m?.text || JSON.parse(m?.data ?? "{}").quote || "").replace(/\s+/g, " ").replace(/[#*`>$[\]]/g, "").trim();
+  return text.length > 60 ? `${text.slice(0, 60).replace(/\s+\S*$/, "")}…` : text;
 }

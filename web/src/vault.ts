@@ -1,6 +1,7 @@
 import { sameTitle } from "../../shared/markup.ts";
 import { post } from "./api.ts";
-import { attempt, go, peek, toast } from "./store.ts";
+import { attempt, go, goTopic, peek, toast } from "./store.ts";
+import { goBeside, showIn } from "./ui.tsx";
 
 /** Everything that has a name and can be linked to: notes, sources, skills, units and topics. */
 export interface Entry { type: "note" | "source" | "skill" | "unit" | "topic"; id: number; topicId: number; title: string; topic: string }
@@ -16,10 +17,10 @@ export function find(index: Index | null, title: string, topicId: number | null)
   return hits.toSorted((a, b) => Number(b.topicId === topicId) - Number(a.topicId === topicId) || ORDER.indexOf(a.type) - ORDER.indexOf(b.type))[0] ?? null;
 }
 
-const beside = (topicId: number, tab: string) => { localStorage.setItem(`pane.${topicId}`, tab); localStorage.setItem("pane.open", "1"); go(`/topic/${topicId}`); };
+const beside = (topicId: number, tab: "reader" | "map") => { showIn(topicId, tab); goBeside(topicId); };
 export function openEntry(e: Entry, heading = "") {
   if (e.type === "note") go(`/notebook/${e.id}${heading ? `?at=${encodeURIComponent(heading)}` : ""}`);
-  else if (e.type === "topic") go(`/topic/${e.id}`);
+  else if (e.type === "topic") goTopic(e.id);
   else if (e.type === "unit") go(`/topic/${e.topicId}/plan`);
   else if (e.type === "source") { localStorage.setItem(`reader.${e.topicId}`, `${e.id}#${heading ? `=${heading}` : ""}`); beside(e.topicId, "reader"); }
   else { localStorage.setItem(`map.${e.topicId}`, String(e.id)); beside(e.topicId, "map"); }

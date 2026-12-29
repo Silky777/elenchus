@@ -1,5 +1,5 @@
-export type ProviderId = "claude" | "codex" | "antigravity";
-export const PROVIDERS: ProviderId[] = ["claude", "codex", "antigravity"];
+export type ProviderId = "claude" | "codex" | "antigravity" | "omp";
+export const PROVIDERS: ProviderId[] = ["claude", "codex", "antigravity", "omp"];
 
 /** A signed-in account. `home` is a separate profile folder, or null for the tool's own default sign-in. */
 export interface Account {
@@ -58,16 +58,24 @@ export interface ModelOffer {
   name: string;
   efforts: string[];
   isDefault?: boolean;
+  /** What its maker says about it. */
+  about?: string;
+  /** Kept by its maker for those who still want it. */
+  old?: boolean;
+  /** False when it can't read pictures. */
+  sees?: boolean;
 }
 
 export interface UsageWindow {
   label: string;
   usedPercent: number;
   resetsAt: string | null;
+  /** It only counts for models with one of these words in their id. */
+  part?: string;
 }
 
 const LIMIT = [
-  "usage limit", "rate limit", "hit your limit", "limit reached", "reached your limit", "quota", "out of credits",
+  "usage limit", "rate limit", "hit your limit", "limit reached", "reached your limit", "quota", "out of credits", "usage credits",
   "too many requests", "resource_exhausted", "resource exhausted", "insufficient credits", "exceeded your current",
   "usage_limit_reached", "weekly limit", "5-hour limit", "session limit",
 ];

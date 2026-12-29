@@ -6,7 +6,7 @@ import type { Account } from "./types.ts";
 const TRACE = process.env.ELENCHUS_TRACE;
 
 /** Variables that would bill an API account or tie a child to the program that started us. */
-const DROP = [/^ANTHROPIC_/i, /^OPENAI_/i, /^CODEX_/i, /^GEMINI_/i, /^GOOGLE_(API|GENAI|APPLICATION)/i, /^CLAUDE/i, /^ELENCHUS_/i, /^RELAY/i];
+const DROP = [/^ANTHROPIC_/i, /^OPENAI_/i, /^CODEX_/i, /^GEMINI_/i, /^GOOGLE_(API|GENAI|APPLICATION)/i, /^CLAUDE/i, /^ELENCHUS_/i, /^RELAY/i, /^(PI|OMP)_/i];
 
 export function agentEnv(account: Account, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -14,6 +14,7 @@ export function agentEnv(account: Account, extra: Record<string, string> = {}): 
   if (account.home) {
     if (account.provider === "claude") env.CLAUDE_CONFIG_DIR = account.home;
     if (account.provider === "codex") env.CODEX_HOME = account.home;
+    if (account.provider === "omp") env.PI_CODING_AGENT_DIR = account.home;
     if (account.provider === "antigravity") env.USERPROFILE = env.HOME = account.home;
   }
   return { ...env, ...extra };

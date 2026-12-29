@@ -10,6 +10,9 @@ const DAY = 86400_000;
 export const RETENTION = 0.9;
 const LONGEST = 3650;
 
+/** Forgotten this often, a card needs another wording and not another repetition. */
+export const SLIPS = 6;
+
 /** 1 forgotten, 2 hard, 3 good, 4 easy. */
 export type Rating = 1 | 2 | 3 | 4;
 export interface Memory { stability: number; difficulty: number }
@@ -55,3 +58,11 @@ export function dayOf(at: Date): number {
 /** The four buttons, each with how long it sends the card away. */
 export const choices = (c: CardState, now: Date, retention = RETENTION): { rating: Rating; days: number }[] =>
   ([1, 2, 3, 4] as const).map((rating) => ({ rating, days: plan(c, rating, now, retention).days }));
+
+/** A typed answer that says the same as the back apart from capitals, accents, punctuation and an article. */
+export function sameAnswer(answer: string, back: string): boolean {
+  const flat = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/^(the|a|an|to|der|die|das|ein|eine|le|la|les|el|los|las|un|une|una) /, "");
+  // Formulas and code live from their signs.
+  if (/[$`\\=^]/.test(back)) return answer.replace(/[\s$`]+/g, "") === back.replace(/[\s$`]+/g, "");
+  return !!flat(answer) && flat(answer) === flat(back);
+}

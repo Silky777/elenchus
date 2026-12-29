@@ -25,7 +25,7 @@ beforeEach(() => {
   app = new Stage(new Db(":memory:"));
   tutor = new Tutor(app);
   planner = new Planner(app, tutor);
-  id = tutor.create({ title: "Probability", goal: "bet well" });
+  id = tutor.create({ title: "Probability", goal: "bet well", target: 4 });
 });
 
 const MAP = { units: [{ title: "Basics", skills: [{ title: "Count outcomes" }, { title: "Update on evidence" }, { title: "Judge independence" }] }] };

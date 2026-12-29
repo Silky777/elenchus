@@ -36,6 +36,16 @@ export function weeksLeft(o: { questions: number; hours: number; answers28: numb
   return o.hoursWeek ? { weeks: o.hours / o.hoursWeek, by: "hours" } : null;
 }
 
+/** What it takes to be done by a day, in hours a week. Null when the day has passed. */
+export function paceOf(hoursLeft: number, until: string, at: Date): { hoursWeek: number; weeks: number } | null {
+  const weeks = (Date.parse(until) + 86400_000 - at.getTime()) / (7 * 86400_000);
+  return weeks <= 0 ? null : { weeks, hoursWeek: hoursLeft / Math.max(1 / 7, weeks) };
+}
+
+/** How much the planner may ask before it plans: rounds, and questions in each of them. */
+export const ASKING = { little: { rounds: 1, most: 4 }, needed: { rounds: 2, most: 6 }, thorough: { rounds: 5, most: 8 } } as const;
+export type Asking = keyof typeof ASKING;
+
 /** Words that name a feeling of knowing and nothing anyone could see. */
 export const vague = (title: string) => /^(understand|know|learn|be familiar|get familiar|familiari[sz]e|appreciate|grasp|introduction|intro|overview|basics?|fundamentals?|explore|study)\b/i.test(title.trim());
 
@@ -46,4 +56,22 @@ export function sample<T extends { unitId: number; lastShown: string | null }>(s
   const out = new Set<T>();
   for (let i = 0; out.size < most; i++) for (const u of units) if (u[i] && out.size < most) out.add(u[i]);
   return skills.filter((s) => out.has(s));
+}
+
+/** Puts skills below what they build on: each layer needs only what stands above it. Inside a layer, neighbours of the same skills stay close. */
+export function layers(skills: { id: number; builds: number[] }[]): number[][] {
+  const by = new Map(skills.map((s) => [s.id, s])), depth = new Map<number, number>(), out: number[][] = [], place = new Map<number, number>();
+  const deep = (id: number, path: number[]): number => {
+    if (depth.has(id)) return depth.get(id)!;
+    const d = Math.max(-1, ...by.get(id)!.builds.filter((b) => by.has(b) && !path.includes(b)).map((b) => deep(b, [...path, id]))) + 1;
+    depth.set(id, d);
+    return d;
+  };
+  for (const s of skills) (out[deep(s.id, [])] ??= []).push(s.id);
+  for (const layer of out) {
+    const mean = (id: number) => { const b = by.get(id)!.builds.filter((x) => place.has(x)); return b.length ? b.reduce((n, x) => n + place.get(x)!, 0) / b.length : 0.5; };
+    const sorted = layer.map((id, i) => ({ id, i, m: mean(id) })).sort((x, y) => x.m - y.m || x.i - y.i);
+    sorted.forEach((x, i) => { layer[i] = x.id; place.set(x.id, (i + 0.5) / layer.length); });
+  }
+  return out;
 }

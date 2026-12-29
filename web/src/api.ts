@@ -20,6 +20,6 @@ export const patch = (path: string, body: unknown) => call("PATCH", path, body);
 export const put = (path: string, body: unknown) => call("PUT", path, body);
 export const del = (path: string) => call("DELETE", path);
 export const upload = (path: string, file: Blob) => call("POST", path, undefined, file);
-/** Files that can become a source. */
-export const SOURCES = ".pdf,application/pdf,.md,.markdown,.txt";
-export const addFile = async (topicId: number, f: File): Promise<{ id: number; words?: number }> => (/\.pdf$/i.test(f.name) || f.type === "application/pdf" ? upload(`/api/topics/${topicId}/pdf?name=${encodeURIComponent(f.name)}`, f) : post(`/api/topics/${topicId}/sources`, { title: f.name.replace(/\.\w+$/, ""), text: await f.text() }));
+/** Files that can become a source. Others are tried as text. */
+export const SOURCES = ".epub,.pdf,.docx,.html,.htm,.md,.markdown,.txt,.csv,.tex,.py,.js,.ts,.java,.c,.cpp,.rs,.go,.r,.m,.sql,.ipynb,.json";
+export const addFile = (topicId: number, f: File, want?: number): Promise<{ id: number; title: string; words: number; kind: string }> => upload(`/api/topics/${topicId}/file?name=${encodeURIComponent(f.name)}${want ? `&want=${want}` : ""}`, f);

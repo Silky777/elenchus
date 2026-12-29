@@ -1,7 +1,7 @@
 import type { App } from "./app.ts";
 import type { Db } from "./db.ts";
 import type { Router } from "./http.ts";
-import { topicBy } from "./params.ts";
+import { coveredTopics, topicBy } from "./params.ts";
 import { sizeOf } from "./tutor/plan.ts";
 import { skillsOf } from "./tutor/state.ts";
 import { dayOf } from "../shared/cards.ts";
@@ -17,7 +17,7 @@ export function spend(db: Db, topicId: number, seconds: number, at = new Date())
 }
 
 export function progress(db: Db, at = new Date(), topicId: number | null = null) {
-  const today = dayOf(at), key = (back: number) => { const d = new Date(today); d.setDate(d.getDate() - back); return dayKey(d); };
+  const hidden = coveredTopics(db), today = dayOf(at), key = (back: number) => { const d = new Date(today); d.setDate(d.getDate() - back); return dayKey(d); };
   const SPAN = 26 * 7, from = new Date(today); from.setDate(from.getDate() - SPAN);
   const since = from.toISOString(), mine = "(?2 IS NULL OR topic_id=?2)";
   const count = (rows: { at: string }[]) => { const n = new Map<string, number>(); for (const r of rows) { const k = dayKey(new Date(r.at)); n.set(k, (n.get(k) ?? 0) + 1); } return n; };
@@ -37,13 +37,22 @@ export function progress(db: Db, at = new Date(), topicId: number | null = null)
   const reviews = db.get(`SELECT count(*) n, sum(verdict='correct') held FROM checks WHERE created_at>=?1 AND purpose IN ('review','assessment') AND aided=0 AND open_book=0 AND ${mine}`, quarter, topicId)!;
   const recalled = db.get("SELECT count(*) n, sum(r.rating>1) held FROM card_reviews r JOIN cards c ON c.id=r.card_id WHERE r.created_at>=?1 AND json_extract(r.before,'$.reps')>0 AND (?2 IS NULL OR c.topic_id=?2)", quarter, topicId)!;
 
+  // How sure they were, and how often they were right then.
+  const sure = db.all(`SELECT confidence, count(*) n, sum(verdict='correct') held FROM checks WHERE created_at>=?1 AND confidence IS NOT NULL AND purpose<>'diagnostic' AND ${mine} GROUP BY confidence`, quarter, topicId);
+  const calibration = ["a guess", "fairly sure", "certain"].map((c) => { const r = sure.find((x) => x.confidence === c); return { confidence: c, n: (r?.n ?? 0) as number, right: (r?.held ?? 0) as number }; });
+  // What went wrong last and hasn't been put right since.
+  const wrong = db.all(`SELECT c.id, c.verdict, c.quote, c.note, c.confidence, c.created_at at, q.prompt, s.id skill_id, s.title skill, t.id topic_id, t.title topic FROM checks c JOIN skills s ON s.id=c.skill_id JOIN topics t ON t.id=c.topic_id JOIN questions q ON q.id=c.question_id
+    WHERE c.id IN (SELECT max(id) FROM checks WHERE purpose<>'diagnostic' GROUP BY skill_id) AND c.verdict<>'correct' AND s.retired=0 AND t.state<>'archived' AND (?1 IS NULL OR t.id=?1) ORDER BY c.confidence='certain' DESC, c.id DESC LIMIT 60`, topicId);
+  // What went wrong could answer a question that is waiting, so it stays covered until then.
+  const covered = [...new Set(wrong.filter((m) => hidden.has(m.topic_id)).map((m) => m.topic as string))], mistakes = wrong.filter((m) => !hidden.has(m.topic_id)).map((m) => ({ id: m.id as number, verdict: m.verdict as string, quote: m.quote as string, note: m.note as string, certain: m.confidence === "certain", at: m.at as string, prompt: m.prompt as string, skillId: m.skill_id as number, skill: m.skill as string, topicId: m.topic_id as number, topic: m.topic as string }));
+
   const month = new Date(at.getTime() - 30 * DAY).toISOString();
   const gained = db.all(`SELECT s.id, s.title, s.level, t.title topic, t.id topic_id, max(c.created_at) at FROM checks c JOIN skills s ON s.id=c.skill_id JOIN topics t ON t.id=c.topic_id
     WHERE c.created_at>=?1 AND c.level_after>=t.target AND c.level_before<t.target AND s.level>=t.target AND s.retired=0 AND (?2 IS NULL OR t.id=?2) GROUP BY s.id ORDER BY at DESC LIMIT 60`, month, topicId)
     .map((s) => ({ id: s.id as number, title: s.title as string, topic: s.topic as string, topicId: s.topic_id as number, at: s.at as string }));
   const week = key(6), four = key(27);
   return {
-    days, ahead, gained, reviews: { n: reviews.n as number, held: (reviews.held ?? 0) as number }, cards: { n: recalled.n as number, held: (recalled.held ?? 0) as number },
+    days, ahead, gained, calibration, mistakes, covered, reviews: { n: reviews.n as number, held: (reviews.held ?? 0) as number }, cards: { n: recalled.n as number, held: (recalled.held ?? 0) as number },
     hoursWeek: topics.reduce((n, t) => n + (t.hours_week ?? 0), 0) as number,
     topics: topics.map((t) => {
       const skills = skillsOf(db, t.id), spent = (since: string) => Math.round((db.get("SELECT sum(seconds) s FROM activity WHERE topic_id=? AND day>=?", t.id, since)!.s ?? 0) / 60) as number;

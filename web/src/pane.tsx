@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ToolsTab } from "./additions.tsx";
-import { addFile, del, get, patch, post, put, SOURCES } from "./api.ts";
+import { del, get, patch, post, put } from "./api.ts";
 import { Editor } from "./editor/editor.tsx";
 import { Icon } from "./icons.tsx";
 import { Markdown, Place } from "./markdown.tsx";
 import { NotesTab } from "./notes.tsx";
 import { StepList } from "./plan.tsx";
 import { Reader } from "./reader.tsx";
-import { attempt, go, toast, useLocal } from "./store.ts";
+import { FileButton, LearnWhole, useFiles, Wants } from "./books.tsx";
+import { openChat } from "./chats.tsx";
+import { attempt, chatPath, go, toast, useLocal } from "./store.ts";
 import type { SkillDetail, SkillView, Source, TopicView } from "./types.ts";
-import { act, ago, IconButton, inDays, KIND_WORDS, Meter, modeName, openSource, plural, site, sourceIcon, Sure, VERDICTS } from "./ui.tsx";
+import { act, ago, Dialog, IconButton, inDays, KIND_WORDS, Meter, modeName, openSource, plural, site, sourceIcon, Sure, VERDICTS } from "./ui.tsx";
 
 const TABS = [["map", "Map"], ["reader", "Reader"], ["library", "Library"], ["notes", "Notes"], ["tools", "Tools"]] as const;
 
-export function RightPane({ t, onWrite, wide, onWide, onClose, onWidth }: { t: TopicView; onWrite: (text: string) => void; wide: boolean; onWide: () => void; onClose: () => void; onWidth: (w: number) => void }) {
+export function RightPane({ t, onWrite, wide, onWide, onClose, onWidth }: { t: TopicView; onWrite?: (text: string) => void; wide: boolean; onWide: () => void; onClose: () => void; onWidth: (w: number) => void }) {
   const [tab, setTab] = useLocal(`pane.${t.id}`, "map");
   const drag = (e: React.PointerEvent) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -29,7 +31,7 @@ export function RightPane({ t, onWrite, wide, onWide, onClose, onWidth }: { t: T
       <div className="ptabs" role="tablist">
         {TABS.map(([key, name], i) => <button key={key} title={`${name} (Alt+${i + 1})`} role="tab" aria-selected={tab === key} className={`p ${tab === key ? "on" : ""}`} onClick={() => setTab(key)}>{name}{key === "library" && fresh > 0 && <span className="mint small">{fresh}</span>}</button>)}
         <span style={{ flex: 1 }} />
-        <IconButton name="wide" label={wide ? "Smaller" : "Larger"} on={wide} onClick={onWide} />
+        <span className="broad"><IconButton name="wide" label={wide ? "Smaller" : "Larger"} on={wide} onClick={onWide} /></span>
         <IconButton name="close" label="Close the side pane (Alt+0)" onClick={onClose} />
       </div>
       <div className="pbody" style={tab === "reader" ? { overflow: "hidden" } : undefined}>
@@ -51,13 +53,13 @@ function MapTab({ t }: { t: TopicView }) {
   // Of a long plan the pane shows the stage the learner is in.
   const at = t.skillList.find((s) => s.id === open)?.unitId, planned = t.plan.state !== "none", stage = t.stages.find((s) => s.id === t.units.find((u) => u.id === (at ?? t.unitNow))?.stageId), units = t.units.filter((u) => !stage || u.stageId === stage.id);
   // What was said before would answer the question, so it stays covered like the sources.
-  const covered = (t.session?.mode === "review" || t.session?.mode === "assessment") && t.question?.state === "open" && !t.question.openedBook;
+  const covered = t.mode === "assessment" || (t.mode === "review" && t.covered);
   return (
     <div className="pad" ref={box}>
       <div style={{ padding: "0 8px", display: "grid", gap: 8 }}>
         <div className="row"><span><b>{t.atTarget}</b> <span className="dim">of {plural(t.skills, "skill")} at level {t.target}</span></span><span className="gap" />{planned ? <button className="btn sm" onClick={() => go(`/topic/${t.id}/plan`)}>Whole plan</button> : <IconButton name="edit" label="Change the map" onClick={() => setEditing(true)} />}</div>
         {t.state === "mastered" ? <div className="small mint">You passed the final assessment.</div>
-          : t.readiness.ready ? <button className="btn go" onClick={() => void act(t.id, { type: "start", mode: "assessment" })} disabled={t.live.busy || t.session?.mode === "assessment"}>Take the final assessment</button>
+          : t.readiness.ready ? <button className="btn go" onClick={() => void act(t.id, { type: "start", mode: "assessment" }).then((ok) => { if (ok) go(chatPath(t.id)); })} disabled={t.busy || t.mode === "assessment"}>Take the final assessment</button>
           : <div className="small faint">Final assessment: {t.readiness.left.join(", ")}.</div>}
       </div>
       {planned && stage && <div style={{ padding: "0 8px" }}><div className="small faint">Stage {t.stages.indexOf(stage) + 1} of {t.stages.length}</div><b>{stage.title}</b></div>}
@@ -92,11 +94,11 @@ function Skill({ s, t, covered, open, onToggle }: { s: SkillView; t: TopicView; 
           {s.held && <span className="mint" title="You still knew it in a review, days later">Held</span>}{t.focus !== s.id && !s.dueAt && !s.held && <span>{s.level ? s.levelName : "Not started"}</span>}{s.steps.some((x) => x.shown) && s.steps.some((x) => !x.shown) && <span>{s.steps.filter((x) => x.shown).length} of {s.steps.length} steps</span>}
         </span>
       </button>
-      {open && <Detail s={s} covered={covered} />}
+      {open && <Detail s={s} t={t} covered={covered} />}
     </div>
   );
 }
-function Detail({ s, covered }: { s: SkillView; covered: boolean }) {
+function Detail({ s, t, covered }: { s: SkillView; t: TopicView; covered: boolean }) {
   const [d, setD] = useState<SkillDetail | null>(null);
   useEffect(() => { void attempt(async () => setD(await get(`/api/skills/${s.id}`))); }, [s.id, s.checks, s.level]);
   return (
@@ -104,6 +106,7 @@ function Detail({ s, covered }: { s: SkillView; covered: boolean }) {
       {s.description && <div className="dim"><Markdown text={s.description} /></div>}
       <StepList steps={s.steps} />
       <div><div>Level {s.level}: {s.levelName.toLowerCase()}</div>{s.needs.length > 0 && <><div className="faint" style={{ marginTop: 5 }}>For level {s.level + 1}:</div><ul>{s.needs.map((n) => <li key={n}>{n}</li>)}</ul></>}</div>
+      {(t.plan.state === "none" || t.plan.ok) && t.mode !== "assessment" && <div className="row wrap"><button className="btn sm" onClick={() => void openChat(t.id, { kind: "talk", skill: s.id })}><Icon name="chat" size={13} />Talk about it</button><button className="btn sm" title="You explain it to someone who doesn't know it yet" onClick={() => void openChat(t.id, { kind: "teach", skill: s.id })}><Icon name="teach" size={13} />Teach it</button></div>}
       {covered && <div className="faint">Your earlier answers are covered while a question is waiting.</div>}
       {!covered && d?.evidence.map((e) => (
         <div className="ev" key={e.id}>
@@ -141,9 +144,9 @@ function MapEditor({ t, onDone }: { t: TopicView; onDone: () => void }) {
 // ── Library ───────────────────────────────────────────────────────────────
 
 function LibraryTab({ t }: { t: TopicView }) {
-  const [link, setLink] = useState(""), [busy, setBusy] = useState(""), [wish, setWish] = useState(""), [paste, setPaste] = useState<{ title: string; text: string } | null>(null);
-  const [query, setQuery] = useState(""), [hits, setHits] = useState<{ source_id: number; title: string; heading: string; anchor: string; text: string }[] | null>(null);
-  const waiting = t.question?.state === "open" && !t.question.openedBook, locked = t.session?.mode === "assessment";
+  const files = useFiles(t.id), [drop, setDrop] = useState(false), [link, setLink] = useState(""), [adding, setBusy] = useState(""), [wish, setWish] = useState(""), [paste, setPaste] = useState<{ title: string; text: string } | null>(null);
+  const [learn, setLearn] = useState<Source | null>(null), [query, setQuery] = useState(""), [hits, setHits] = useState<{ source_id: number; title: string; heading: string; anchor: string; text: string }[] | null>(null);
+  const busy = files.busy || adding, waiting = t.covered, locked = t.mode === "assessment";
   const add = async (what: string, work: () => Promise<{ id: number; words?: number }>) => {
     setBusy(what);
     const r = await attempt(work);
@@ -151,7 +154,6 @@ function LibraryTab({ t }: { t: TopicView }) {
     if (r?.words === 0) toast("Added. This PDF has no readable text, so the tutor can't see inside it.");
     return !!r;
   };
-  const addFiles = async (list: File[]) => { for (const f of list) await add(`Reading ${f.name}`, () => addFile(t.id, f)); };
   /** What can't be opened stays in the field. */
   const addLinks = async () => {
     const left: string[] = [], links = link.split(/\s+/).filter(Boolean);
@@ -167,14 +169,17 @@ function LibraryTab({ t }: { t: TopicView }) {
   const original = (s: Source) => { const label = waiting ? "Open the original. It counts as opening a source" : "Open the original"; return s.url && !locked && <a className="iconbtn" href={s.url} target="_blank" rel="noreferrer" title={label} aria-label={label} onClick={() => { if (waiting) void attempt(() => post(`/api/topics/${t.id}/opened`)); }}><Icon name="link" size={14} /></a>; };
   const ready = t.sources.filter((s) => s.state === "ready") as Source[], fresh = t.sources.filter((s) => s.state === "suggested") as Source[];
   return (
-    <div className="pad" onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); void addFiles([...e.dataTransfer.files]); } }}>
+    <div className={`pad drops ${drop ? "drop" : ""}`} onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrop(true); } }} onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDrop(false); }} onDrop={(e) => { setDrop(false); if (e.dataTransfer.files.length) { e.preventDefault(); void files.add([...e.dataTransfer.files]); } }}>
+      <Wants t={t} />
+      {learn && <Dialog title={`Learn “${learn.title}”`} onClose={() => setLearn(null)}><LearnWhole t={t} id={learn.id} onDone={() => setLearn(null)} /></Dialog>}
       <form style={{ display: "grid", gap: 8 }} onSubmit={(e) => { e.preventDefault(); void addLinks(); }}>
         <div className="row" style={{ alignItems: "flex-start" }}><textarea className="input grows" rows={1} value={link} onChange={(e) => setLink(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void addLinks(); } }} placeholder="Add a web page, PDF, paper or video by link, or several" aria-label="Links, one on each line" /><button className="btn" disabled={!link.trim() || !!busy}>Add</button></div>
         <div className="row small dim">
-          <label className="btn sm plain" style={{ cursor: "pointer" }}><Icon name="doc" size={14} />PDF or Markdown file<input type="file" accept={SOURCES} multiple hidden onChange={(e) => { const list = [...(e.target.files ?? [])]; e.target.value = ""; void addFiles(list); }} /></label>
+          <FileButton className="btn sm" onFiles={(l) => void files.add(l)}><Icon name="book" size={14} />Books and files</FileButton>
           <button type="button" className="btn sm plain" onClick={() => setPaste(paste ? null : { title: "", text: "" })}><Icon name="edit" size={14} />Paste text</button>
-          {busy && <span className="purple">{busy}</span>}
+          {busy && <span className="purple cut">{busy}</span>}
         </div>
+        {!busy && <div className="small faint">EPUB, PDF, Word, web pages, Markdown, text and code. You can also drop them here.</div>}
       </form>
       {paste && <div style={{ display: "grid", gap: 8 }}><input className="input" placeholder="Title" value={paste.title} onChange={(e) => setPaste({ ...paste, title: e.target.value })} /><Editor field rows={6} topicId={t.id} value={paste.text} onChange={(text) => setPaste((p) => p && { ...p, text })} label="Text" placeholder="Text, Markdown is fine" /><button className="btn sm" style={{ justifySelf: "start" }} disabled={!paste.text.trim() || !!busy} onClick={() => void add("Adding", () => post(`/api/topics/${t.id}/sources`, paste)).then((ok) => { if (ok) setPaste(null); })}>Add the text</button></div>}
 
@@ -197,8 +202,8 @@ function LibraryTab({ t }: { t: TopicView }) {
         {hits && <div className="unit">{hits.map((h, i) => <button className="src link" key={i} onClick={() => openSource(t.id, h.source_id, h.anchor)}><Icon name="search" size={14} /><span className="t">{h.heading || h.title}</span><span /><span className="s">{h.text}…<br />{h.title}</span></button>)}{!hits.length && <div className="faint small" style={{ padding: "0 8px" }}>Nothing found.</div>}</div>}
         <div className="unit"><h3>In this library</h3>{ready.map((s) => (
           <div className="src link" key={s.id}><Icon name={sourceIcon(s.kind)} /><button className="t" onClick={() => openSource(t.id, s.id)}>{s.title}</button>
-            <span className="acts">{original(s)}<Sure label="Remove" ask="Remove?" onYes={() => void attempt(() => del(`/api/sources/${s.id}`))} className="btn sm plain" /></span>
-            <span className="s">{describe(s)}{!s.opened_at && <span className="mint"> · new</span>}</span></div>
+            <span className="acts">{original(s)}{s.kind !== "video" && !t.planner.books.includes(s.id) && <IconButton name="teach" label="Learn all of it" onClick={() => setLearn(s)} />}<Sure label="Remove" ask="Remove?" onYes={() => void attempt(() => del(`/api/sources/${s.id}`))} className="btn sm plain" /></span>
+            <span className="s">{describe(s)}{t.planner.books.includes(s.id) && <span className="purple"> · the plan follows it</span>}{!s.opened_at && <span className="mint"> · new</span>}</span></div>
         ))}</div>
       </> : <p className="small faint" style={{ padding: "0 8px" }}>No sources yet. The tutor can use what is here, send you to a passage and question you on it.</p>}
     </div>

@@ -7,6 +7,7 @@ import { now, type Row } from "../db.ts";
 import type { Router } from "../http.ts";
 import { prefsOf, setPrefs } from "../prefs.ts";
 import type { AgentProcess } from "../providers/index.ts";
+import { ROLE_NEEDS } from "../../shared/pick.ts";
 import { ok, Refused, type Tool } from "../tools.ts";
 import { inert } from "../tutor/brief.ts";
 import { addAddition, additionBy, additionsOf, changeAddition, type Kind } from "./additions.ts";
@@ -56,15 +57,13 @@ export class Maker {
     db.event("make", o.topicId ?? null, wish.slice(0, 200));
     void (async () => {
       try {
-        const agent = this.#agent = await this.app.agent({
-          choice: this.app.choice("builder"), access: "tutor", system: readFileSync(join(ROOT, "prompts", "maker.md"), "utf8"),
+        const r = await this.app.work({
+          role: "maker", topicId: o.topicId ?? null, choice: this.app.choice("builder"), need: ROLE_NEEDS.maker, on: (a) => { this.#agent = a; job.said = ""; }, access: "tutor", system: readFileSync(join(ROOT, "prompts", "maker.md"), "utf8"),
           grant: { tools: MAKER_TOOLS, call: async (tool, a) => { show({ stylesheet: "Reading the app's look", look_at_addition: "Reading what is there" }[tool.name] ?? "Saving"); const r = this.use(tool.name, a, topic, job.made); this.app.emit({ type: "additions" }); return ok(r); } },
-        });
-        const r = await agent.turn({ text: this.#ask(wish, topic, o.additionId ?? null) }, (e) => { if (e.type === "text") { job.said += e.delta; show("Writing"); } else if (e.type === "status") show(e.text); });
+        }, { text: this.#ask(wish, topic, o.additionId ?? null) }, (e) => { if (e.type === "text") { job.said += e.delta; show("Writing"); } else if (e.type === "status") show(e.text); });
         if (!r.ok) job.problem = r.kind === "stopped" ? "Stopped." : r.message.slice(0, 600);
         else if (!job.made.length && !job.said.trim()) job.problem = "Nothing came of it. Try saying it in another way.";
       } catch (e) { job.problem = e instanceof Error ? e.message : String(e); }
-      this.#agent?.close();
       this.#agent = undefined;
       Object.assign(job, { busy: false, status: "" });
       if (job.problem && job.problem !== "Stopped.") db.event("failure", null, `maker: ${job.problem}`);

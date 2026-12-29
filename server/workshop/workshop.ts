@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { App } from "../app.ts";
 import { DATA_DIR, dataPath, PREVIEW, ROOT } from "../config.ts";
 import { backup, now, type Row } from "../db.ts";
+import { ROLE_NEEDS } from "../../shared/pick.ts";
 import type { AgentProcess } from "../providers/index.ts";
 import { killTree, run } from "../providers/process.ts";
 import { ok, Refused, type Tool } from "../tools.ts";
@@ -175,7 +176,7 @@ export class Workshop {
     this.#link(dir);
 
     let report: Row | null = null, checks: CheckResult[] = [];
-    const choice = this.app.choice("builder");
+    const { roster } = this.app, { choice, ...picked } = roster.pick(this.app.choice("builder"), ROLE_NEEDS.builder, { files: true }), log = roster.begin("builder", null, { choice, ...picked }), from = Date.now();
     const agent = job.agent = await this.app.agent({
       choice, access: "build", cwd: dir, system: readFileSync(join(ROOT, "prompts", "builder.md"), "utf8"),
       grant: {
@@ -202,6 +203,7 @@ export class Workshop {
       });
       heed();
       this.#log(id, "builder", r.text);
+      roster.end(log, { ok: r.ok, reason: r.ok ? "" : r.kind, seconds: (Date.now() - from) / 1000 });
       if (!r.ok) throw new Refused(r.message);
       status("Running the checks");
       checks = await this.#check(dir, id);
@@ -429,10 +431,10 @@ export class Workshop {
     const status = (s: string) => { this.scouting = s; this.#changed(); };
     status("Starting");
     void (async () => {
-      let filed = 0, agent: AgentProcess | undefined;
+      let filed = 0;
       try {
-        agent = await this.app.agent({
-          choice: this.app.choice("builder"), access: "tutor", system: readFileSync(join(ROOT, "prompts", "scout.md"), "utf8"),
+        const r = await this.app.work({
+          role: "scout", choice: this.app.choice("builder"), need: ROLE_NEEDS.scout, access: "tutor", system: readFileSync(join(ROOT, "prompts", "scout.md"), "utf8"),
           grant: {
             tools: SCOUT_TOOLS,
             call: async (tool, a) => {
@@ -453,11 +455,9 @@ export class Workshop {
               return ok(`Filed. ${3 - filed} more at most.`);
             },
           },
-        });
-        const r = await agent.turn({ text: `Look for improvements.${wish.trim() ? ` The user is thinking of this: ${wish.trim()}` : ""}` }, () => {});
+        }, { text: `Look for improvements.${wish.trim() ? ` The user is thinking of this: ${wish.trim()}` : ""}` }, () => {});
         db.setSetting("scout.last", !r.ok ? r.message.slice(0, 400) : filed ? "" : r.text.slice(0, 400));
       } catch (e) { db.setSetting("scout.last", e instanceof Error ? e.message : String(e)); }
-      agent?.close();
       status("");
     })();
   }
