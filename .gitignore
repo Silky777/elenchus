@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+.workshop/
+tools/
+*.log
+posts/
+config.local.json

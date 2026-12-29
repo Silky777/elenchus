@@ -1,0 +1,114 @@
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { del, patch, post } from "./api.ts";
+import { Composer, type ComposerHandle } from "./composer.tsx";
+import { Editor } from "./editor/editor.tsx";
+import { RightPane } from "./pane.tsx";
+import { PlanView } from "./plan.tsx";
+import { attempt, closeTab, go, loadTopic, useLocal, useStore } from "./store.ts";
+import { Conversation } from "./talk.tsx";
+import type { TopicView } from "./types.ts";
+import { act, Dialog, IconButton, Item, modeName, Popup, Select, Sure } from "./ui.tsx";
+
+const small = () => innerWidth <= 800;
+
+export function TopicScreen({ id }: { id: number }) {
+  const t = useStore((s) => s.topics[id]);
+  const [open, setOpen] = useLocal("pane.open", "1"), [width, setWidth] = useLocal("pane.width", "410"), [wide, setWide] = useLocal("pane.wide", "0");
+  const [side, setSide] = useState(false), route = useStore((s) => s.route), composer = useRef<ComposerHandle>(null), [dialog, setDialog] = useState<"" | "finish" | "edit">("");
+  useEffect(() => loadTopic(id), [id]);
+  useSpent(id);
+  if (!t) return <div className="empty"><p>Opening</p></div>;
+  const plan = t.plan.state !== "none" && (!t.plan.ok || /\/plan\b/.test(route));
+  const toggle = () => { if (small()) setSide(!side); else setOpen(open === "1" ? "0" : "1"); };
+  const head = <Head t={t} plan={plan} onDialog={setDialog} onPane={plan ? undefined : toggle} pane={open === "1"} />;
+  const dialogs = <>{dialog === "finish" && <Finish t={t} onClose={() => setDialog("")} />}{dialog === "edit" && <EditTopic t={t} onClose={() => setDialog("")} />}</>;
+  if (plan) return <div className="topic solo"><section className="talk">{head}<PlanView t={t} /></section>{dialogs}</div>;
+  return (
+    <div className={`topic ${open !== "1" ? "solo" : wide === "1" ? "wide" : ""} ${side ? "showside" : ""}`} style={{ "--right": `${width}px` } as CSSProperties}>
+      <section className="talk">
+        {head}
+        <Conversation t={t} onQuote={(s) => composer.current?.quote(s)} />
+        <Composer t={t} handle={composer} onFinish={() => (t.session?.answers ? setDialog("finish") : void act(t.id, { type: "finish" }))} />
+      </section>
+      {(open === "1" || side) && <RightPane t={t} onWrite={(s) => composer.current?.write(s)} wide={wide === "1"} onWide={() => setWide(wide === "1" ? "0" : "1")} onClose={toggle} onWidth={(w) => { setWide("0"); setWidth(String(w)); }} />}
+      {dialogs}
+    </div>
+  );
+}
+
+/** Counts the time someone is really at work here: the page is in view and something was done in the last minutes. */
+function useSpent(id: number) {
+  useEffect(() => {
+    let last = Date.now(), seconds = 0;
+    const alive = () => { last = Date.now(); }, events = ["pointermove", "keydown", "wheel", "pointerdown"] as const;
+    const tell = () => { const n = seconds; seconds = 0; if (n > 4) void post(`/api/topics/${id}/time`, { seconds: n }).catch(() => {}); };
+    const tick = setInterval(() => { if (document.visibilityState === "visible" && Date.now() - last < 180_000) seconds += 10; if (seconds >= 60) tell(); }, 10_000);
+    for (const e of events) addEventListener(e, alive, { passive: true });
+    return () => { clearInterval(tick); for (const e of events) removeEventListener(e, alive); tell(); };
+  }, [id]);
+}
+
+// ── Head ──────────────────────────────────────────────────────────────────
+
+function Head({ t, onPane, pane, plan, onDialog }: { t: TopicView; onPane?: () => void; pane?: boolean; plan: boolean; onDialog: (d: "finish" | "edit") => void }) {
+  const s = t.session;
+  return (
+    <div className="talk-head">
+      <h2 title={t.title}>{t.title}</h2>
+      {t.plan.state !== "none" && !t.plan.ok ? <span className="chip purple">Planning</span> : s && <span className="chip purple mode">{modeName(s.mode, !!s.stageId)}</span>}
+      {s?.minutes && <Clock start={s.startedAt} minutes={s.minutes} />}
+      {t.plan.state !== "none" && t.plan.ok && <Select label="What to show" value={plan ? "plan" : "talk"} options={[["talk", "Lesson"], ["plan", "Plan"]]} onChange={(v) => go(`/topic/${t.id}${v === "plan" ? "/plan" : ""}`)} />}
+      <span style={{ flex: 1 }} />
+      {!plan && s && s.mode !== "diagnostic" && s.mode !== "assessment" && !t.live.busy && <button className="btn sm" onClick={() => (s.answers ? onDialog("finish") : void act(t.id, { type: "finish" }))}>Finish<span className="long">session</span></button>}
+      <Popup className="down right" button={(open) => <IconButton name="dots" label="More" onClick={open} />}>
+        {(close) => <>
+          <Item icon="edit" onClick={() => { onDialog("edit"); close(); }}>Goal, depth and teaching</Item>
+          {t.plan.state === "none" && <Item icon="map" onClick={() => { void attempt(async () => { await post(`/api/topics/${t.id}/plan`, {}); go(`/topic/${t.id}/plan`); }); close(); }}>Make a learning plan</Item>}
+          <Item icon="chart" onClick={() => { go(`/progress?topic=${t.id}`); close(); }}>Progress in this topic</Item>
+          <Item icon="cards" onClick={() => { go(`/cards?topic=${t.id}`); close(); }}>Memory cards</Item>
+          <Item icon="doc" onClick={() => { location.href = `/api/topics/${t.id}/export`; close(); }}>Save as a Markdown file</Item>
+          <Item icon="flag" onClick={() => { void attempt(() => patch(`/api/topics/${t.id}`, { state: t.state === "archived" ? "active" : "archived" })); close(); }}>{t.state === "archived" ? "Take out of the archive" : "Move to the archive"}</Item>
+        </>}
+      </Popup>
+      {onPane && <IconButton name="pane" label={pane ? "Hide the side pane" : "Show the side pane"} on={pane} onClick={onPane} />}
+    </div>
+  );
+}
+
+function Clock({ start, minutes }: { start: string; minutes: number }) {
+  const [, tick] = useState(0);
+  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 20_000); return () => clearInterval(t); }, []);
+  const left = Math.ceil(minutes - (Date.now() - Date.parse(start)) / 60_000);
+  return <span className={`chip ${left <= 0 ? "amber" : ""}`} title={`You set aside ${minutes} minutes`}><span>{left > 0 ? `${left} min left` : "Time is up"}</span></span>;
+}
+
+function Finish({ t, onClose }: { t: TopicView; onClose: () => void }) {
+  const [text, setText] = useState("");
+  const done = async () => { if (await act(t.id, { type: "finish", text })) onClose(); };
+  return (
+    <Dialog title="Finish this session" onClose={onClose}>
+      <p className="dim">Before you go, write down what you now know, without looking back. Recalling it once is what makes it stay. The tutor reads it and the notebook keeps it. You can leave it empty.</p>
+      <Editor field autoFocus rows={7} topicId={t.id} value={text} onChange={setText} onSend={() => void done()} label="What you now know" placeholder="What I worked out today" />
+      <div className="ends"><button className="btn plain" onClick={onClose}>Keep going</button><button className="btn go" onClick={() => void done()}>{text.trim() ? "Finish" : "Finish without writing"}</button></div>
+    </Dialog>
+  );
+}
+
+function EditTopic({ t, onClose }: { t: TopicView; onClose: () => void }) {
+  const [form, setForm] = useState({ title: t.title, goal: t.goal, background: t.background, manner: t.manner, target: t.target, hoursWeek: t.hoursWeek ? String(t.hoursWeek) : "" });
+  const put = (more: Partial<typeof form>) => setForm((f) => ({ ...f, ...more }));
+  const save = () => attempt(async () => { await patch(`/api/topics/${t.id}`, form); onClose(); });
+  return (
+    <Dialog title="Goal, depth and teaching" onClose={onClose}>
+      <label className="field"><span>Topic</span><input className="input" value={form.title} onChange={(e) => put({ title: e.target.value })} /></label>
+      <div className="field"><span>What you want to be able to do</span><Editor field rows={2} topicId={t.id} value={form.goal} onChange={(goal) => put({ goal })} onSend={() => void save()} label="What you want to be able to do" /></div>
+      <div className="field"><span>What you bring</span><Editor field rows={2} topicId={t.id} value={form.background} onChange={(background) => put({ background })} onSend={() => void save()} label="What you bring" /></div>
+      <div className="field"><span>How you want to be taught here</span><Editor field rows={2} topicId={t.id} value={form.manner} onChange={(manner) => put({ manner })} onSend={() => void save()} label="How you want to be taught here" placeholder="For example: examples from biology, and let me sketch before I calculate" /></div>
+      <div className="row wrap"><span className="dim small">Depth</span><Select label="Depth" value={String(form.target)} options={[["4", "Do it on my own"], ["5", "Teach it"]]} onChange={(v) => put({ target: Number(v) })} />{t.plan.state !== "none" && <label className="row"><span className="dim small">Hours a week</span><input className="input" style={{ width: 70 }} inputMode="decimal" value={form.hoursWeek} onChange={(e) => put({ hoursWeek: e.target.value })} /></label>}</div>
+      <div className="ends">
+        <Sure label="Delete topic" ask="Delete it with everything in it?" className="btn plain danger" onYes={() => void attempt(async () => { await del(`/api/topics/${t.id}`); closeTab(t.id); go("/today"); })} />
+        <span style={{ flex: 1 }} /><button className="btn plain" onClick={onClose}>Cancel</button><button className="btn go" onClick={() => void save()}>Save</button>
+      </div>
+    </Dialog>
+  );
+}
