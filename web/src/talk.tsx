@@ -5,6 +5,7 @@ import { Editor } from "./editor/editor.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { Markdown, Place } from "./markdown.tsx";
 import { BookCard, FollowCard } from "./books.tsx";
+import { ChangeCard } from "./plan.tsx";
 import { SpeakButton } from "./speech.tsx";
 import { AUTO } from "../../shared/pick.ts";
 import { addOlder, attempt, go, keyOf, toast, useLive, useStore } from "./store.ts";
@@ -13,7 +14,7 @@ import { accountLine, act, Dialog, KIND_WORDS, modeName, openSource, PickedBar, 
 
 /** The conversation of a topic, and what can happen next in it. */
 export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: string) => void }) {
-  const box = useRef<HTMLDivElement>(null), stick = useRef(true), top = useRef(0), height = useRef(0), live = useLive(t.id, t.chat), side = t.chat > 0;
+  const box = useRef<HTMLDivElement>(null), stick = useRef(true), top = useRef(0), height = useRef(0), live = useLive(t.id, t.chat), side = t.chat > 0, who = t.chatKind === "plan" ? "Planner" : "Tutor";
   const last = t.messages[t.messages.length - 1], place = useMemo(() => ({ topicId: t.id, depth: 0 }), [t.id]);
   const { picked, look, clear } = usePicked(box), [card, setCard] = useState<string | null>(null), [away, setAway] = useState(false);
   // New text keeps the end in view, unless the learner has scrolled up to read.
@@ -63,7 +64,7 @@ export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: str
             const past = side ? undefined : t.sessions.find((s) => s.id === m.sessionId), name = side ? "" : t.session?.id === m.sessionId ? modeName(t.session.mode, !!t.session.stageId) : past ? modeName(past.mode as string, !!past.stage_id) : "";
             const open = !!m.question && m.question.id === t.question?.id && m.question.state === "open";
             return [first && <div className="divider" key={`d${m.sessionId}`}>{name ? `${name}, ` : ""}{new Date(m.at).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</div>,
-              <Message key={m.id} m={m} topicId={t.id} chat={t.chat} last={m === last && !t.live.busy} open={open} mode={open ? t.session?.mode : undefined} waiting={m.data.cards?.length ? waiting : ""} free={free} />];
+              <Message key={m.id} m={m} topicId={t.id} chat={t.chat} who={who} last={m === last && !t.live.busy} open={open} mode={open ? t.session?.mode : undefined} waiting={m.data.cards?.length ? waiting : ""} free={free} />];
           })}
           {live.busy && <Working t={t} />}
           {!live.busy && !t.held && (side ? <Beside t={t} /> : <Next t={t} />)}
@@ -80,13 +81,13 @@ export function Conversation({ t, onQuote }: { t: TopicView; onQuote: (text: str
   );
 }
 
-interface MessageProps { m: MessageView; topicId: number; chat: number; last: boolean; open: boolean; mode?: string; waiting: string; free: boolean }
-const Message = memo(function Message({ m, topicId, chat, last, open, mode, waiting, free }: MessageProps) {
+interface MessageProps { m: MessageView; topicId: number; chat: number; who: string; last: boolean; open: boolean; mode?: string; waiting: string; free: boolean }
+const Message = memo(function Message({ m, topicId, chat, who, last, open, mode, waiting, free }: MessageProps) {
   if (m.role === "app") return last ? null : <div className="divider">Interrupted: {REASONS[m.data.reason] ?? "a problem"}</div>;
   if (m.role === "learner") return <Mine m={m} topicId={topicId} chat={chat} free={free} />;
   return (
     <div className="said" data-m={m.id}>
-      <TutorName provider={m.data.provider} account={m.data.account} model={m.data.model} why={m.data.auto ? m.data.why : ""}><SpeakButton text={[m.text, m.question?.prompt].filter(Boolean).join("\n\n")} /></TutorName>
+      <TutorName who={who} provider={m.data.provider} account={m.data.account} model={m.data.model} why={m.data.auto ? m.data.why : ""}><SpeakButton text={[m.text, m.question?.prompt].filter(Boolean).join("\n\n")} /></TutorName>
       <Steps steps={(m.data.steps ?? []).map((s: any) => ({ ...s, state: s.state === "failed" ? "failed" : "done" }))} />
       {m.text && <Markdown text={m.text} />}
       {(m.data.cards ?? []).map((c: any, i: number) => <Card key={i} c={c} topicId={topicId} chat={chat} waiting={waiting.split(",").map(Number)} free={free} />)}
@@ -98,7 +99,7 @@ const Message = memo(function Message({ m, topicId, chat, last, open, mode, wait
 const ACTS: Record<string, string> = { stuck: "I'm stuck", harder: "Harder, please", easier: "Easier, please", tell: "Just tell me" };
 function Mine({ m, topicId, chat, free }: { m: MessageView; topicId: number; chat: number; free: boolean }) {
   const [contest, setContest] = useState(false);
-  const acted = !["answer", "recall", "discuss", "contest"].includes(m.kind) && !(m.kind === "command" && m.text), code = m.question?.format === "code" && m.kind === "answer" && !m.text.includes("```");
+  const acted = !["answer", "ask", "recall", "discuss", "contest"].includes(m.kind) && !(m.kind === "command" && m.text), code = m.question?.format === "code" && m.kind === "answer" && !m.text.includes("```");
   const graded = m.kind === "answer" && m.grades?.some((g) => g.verdict !== "stuck");
   const foot = <>
     {m.grades?.map((g, i) => { const [word, tone] = VERDICTS[g.verdict] ?? [g.verdict, ""]; return <span key={i} className={`chip ${tone}`} title={g.note || undefined}><b className={tone}>{word}</b><span>{g.skill}</span>{g.after !== g.before && <span className={g.after > g.before ? "mint" : "amber"}>level {g.before} → {g.after}</span>}</span>; })}
@@ -138,12 +139,12 @@ function Contest({ m, topicId, chat, onClose }: { m: MessageView; topicId: numbe
 
 type Provider = Parameters<typeof Logo>[0]["provider"];
 /** `why`: what decided when the app chose the model itself. */
-function TutorName({ provider, account, model, why, children }: { provider: Provider; account: string; model: string; why?: string; children?: ReactNode }) {
+function TutorName({ who, provider, account, model, why, children }: { who: string; provider: Provider; account: string; model: string; why?: string; children?: ReactNode }) {
   const [told, tell] = useState(false), known = useStore((s) => s.app?.accounts)?.flatMap((a) => a.models)
     // Tools report the exact version or effort behind the name that was chosen.
     .filter((m) => model === m.id || model?.startsWith(`${m.id}-`)).sort((a, b) => b.id.length - a.id.length)[0]?.name;
   return (
-    <div className="said-head"><Logo provider={provider} size={15} /><b>Tutor</b><span className="cut">{account}{model ? ` · ${known ?? model}` : ""}</span>
+    <div className="said-head"><Logo provider={provider} size={15} /><b>{who}</b><span className="cut">{account}{model ? ` · ${known ?? model}` : ""}</span>
       {why && <button className="whyb" title={`Chosen for you. ${why}`} aria-label="Why this model" aria-expanded={told} onClick={() => tell(!told)}><Icon name="spark" size={12} /></button>}{why && told && <span className="cut">{why}</span>}{children}</div>
   );
 }
@@ -151,10 +152,12 @@ function TutorName({ provider, account, model, why, children }: { provider: Prov
 const STEP_WORDS: Record<string, string> = {
   grade_answer: "Graded your answer", regrade: "Corrected a grade", record_telling: "Explains", misconception: "Noted a misconception", set_skill_map: "Worked on the map", finish_diagnostic: "Placed your skills", set_focus: "Changed the focus",
   search_library: "Searched your library", read_source: "Read a source", find_sources: "Looked for sources", add_source: "Added a source", remember_about_learner: "Remembered something about you", suggest_feature: "Suggested a change to the app", read_notes: "Read your notes",
-  write_unit: "Changed the unit", unit_note: "Wrote down how this unit went", note_for_planner: "Left a note for the planner", skill_history: "Looked at earlier answers", search_conversations: "Looked back at earlier sessions", look_at_plan: "Looked at the plan", annotate: "Wrote in the margin",
+  write_unit: "Changed the unit", unit_note: "Wrote down how this unit went", note_for_planner: "Left a note for the planner", skill_history: "Looked at earlier answers", search_conversations: "Looked back at earlier sessions", look_at_plan: "Looked at the plan", annotate: "Wrote in the margin", propose_change: "Proposed a change",
 };
 function Steps({ steps }: { steps: { id: string; name: string; detail: string; state: string }[] }) {
-  const shown = steps.filter((s) => STEP_WORDS[s.name] && !(s.state === "failed"));
+  const all = steps.filter((s) => STEP_WORDS[s.name] && !(s.state === "failed")), said = (s: (typeof steps)[number]) => STEP_WORDS[s.name] + (["search_library", "find_sources"].includes(s.name) ? s.detail : "");
+  // The same thing several times in a row stands there once.
+  const shown = all.filter((s, i) => !all[i + 1] || said(all[i + 1]) !== said(s));
   if (!shown.length) return null;
   return <div className="steps">{shown.map((s) => <span key={s.id} className={`chip ${s.state}`}><i /><span>{STEP_WORDS[s.name]}</span>{["search_library", "find_sources"].includes(s.name) && s.detail && <span className="mono">{s.detail}</span>}</span>)}</div>;
 }
@@ -164,7 +167,7 @@ function Working({ t }: { t: TopicView }) {
   const { account, model } = useChoiceNames(t.choice), live = useLive(t.id, t.chat);
   return (
     <div className="said" aria-live="polite">
-      {account && <div className="said-head"><Logo provider={account.provider} size={15} /><b>Tutor</b><span>{account.name} · {model}</span></div>}
+      {account && <div className="said-head"><Logo provider={account.provider} size={15} /><b>{t.chatKind === "plan" ? "Planner" : "Tutor"}</b><span>{account.name} · {model}</span></div>}
       <Steps steps={live.steps} />
       {live.text && <Markdown text={live.text} />}
       <div className="thinking"><span className="dot work" />{live.status || "Working"}</div>
@@ -193,6 +196,7 @@ function Card({ c, topicId, chat, waiting, free }: { c: any; topicId: number; ch
   switch (c.type) {
     case "map": return box("map", c.first ? "Your map is drawn" : "The map has changed", `${plural(c.units, "unit")}, ${plural(c.skills, "skill")}. Change it if it doesn't fit what you want.`, look);
     case "unit": return box("map", <>The unit “{c.title}” has changed</>, `It has ${plural(c.skills, "skill")} now.`, whole);
+    case "change": return <ChangeCard topicId={topicId} chat={chat} c={c} />;
     case "plannote": return box("flag", "Noted for the planner", c.text, whole);
     case "placed": return box("flag", "Your skills are placed", "From here on, levels move only with what you show.", look);
     case "told": return box("bulb", <>Explained: {c.what}</>, "The next answers on this count as helped. It comes back later without help.", undefined, "amber");
@@ -254,11 +258,18 @@ function Next({ t }: { t: TopicView }) {
     </Start>
   );
 }
+const ABOUT_THE_PLAN = ["Why this order?", "What is missing for my goal?", "Where does it stay on the surface?", "What could I leave out?", "How does it compare with a good course?", "Are the hours honest?"];
 /** Below a chat beside the lessons. There the learner leads, so little has to be offered. */
 function Beside({ t }: { t: TopicView }) {
   const last = t.messages[t.messages.length - 1], teach = t.chatKind === "teach", focus = t.skillList.find((s) => s.id === t.focus);
   if (last?.kind === "problem" || t.session?.pending) return <Trouble t={t} m={last?.kind === "problem" ? last : undefined} />;
   if (last) return null;
+  if (t.chatKind === "plan") return (
+    <Start title="Question the plan" text="Ask about it as a whole. Nothing changes by talking. If something should be different, you get it as a proposal, and only what you agree to is changed."
+      below={<div className="chips" style={{ justifyContent: "center" }}>{ABOUT_THE_PLAN.map((q) => <button key={q} className="chip big" onClick={() => void act(t.id, { type: "answer", text: q })}>{q}</button>)}</div>}>
+      <button className="btn go" onClick={() => void act(t.id, { type: "go" })}>Show me the plan from above</button>
+    </Start>
+  );
   return teach ? <Start title={focus ? `Teach “${focus.title}”` : "You teach"} text="The tutor plays someone who doesn't know it yet, and asks back."><button className="btn go" onClick={() => void act(t.id, { type: "go" })}>Start</button></Start>
     : <Start title="A chat beside the lessons" text="Ask what you like, try an idea out or follow a side road. The tutor knows your plan, your notes and your library, and what you show here counts as well."><button className="btn" onClick={() => void act(t.id, { type: "go" })}>Let the tutor begin</button></Start>;
 }

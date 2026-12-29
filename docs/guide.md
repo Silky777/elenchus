@@ -41,7 +41,8 @@ A plan has stages, units, skills and steps, as many as the goal needs. One theor
 
 - The planner first asks you questions, from a few up to several rounds with small tasks. You choose how much it may ask, and you can stop at any time. Then it writes the outline to the very end of the goal, and the units one after the other. You can start as soon as the first stage is written.
 - Of a very long plan, the units furthest away stay outlined. The planner writes them when you get closer, using what is known about you by then. It does that by itself after a session, and it uses your account like a lesson does.
-- You can edit stages, units, skills and steps, or say in words what should be different. What you have worked on stays.
+- **Question the plan** opens a chat about the plan as a whole, before you agree to it or at any time later. Ask why it goes in this order, what is missing, where it stays on the surface, or how it compares with a good course. Talking changes nothing. If something should be different, you get it as a proposal that says what would change, what it costs in hours and what builds on it. Only what you agree to is changed, and the rest of the plan stays as it is.
+- You can edit stages, units, skills and steps yourself. For something larger, **Have it revised**: the planner then goes over the whole plan by what you say. What you have worked on stays.
 - "What builds on what" shows the skills of a stage as a drawing.
 - With a date and hours a week, the plan says whether both can be kept.
 - You can take units in another order, or press **Test me on it** for something you already know.

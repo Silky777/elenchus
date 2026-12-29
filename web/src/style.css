@@ -186,6 +186,7 @@ textarea.input { resize: vertical; min-height: 68px; line-height: 1.5; }
 .card > .icon { margin-top: 2px; color: var(--dim); }
 .card .body2 { flex: 1; min-width: 0; display: grid; gap: 4px; }
 .card .btn { align-self: center; }
+.proposal { border-color: var(--q-edge); } .proposal.made, .proposal.declined { border-color: var(--line); } .proposal.made > .icon { color: var(--mint); } .proposal ul { margin: 2px 0; padding-left: 18px; display: grid; gap: 5px; } .proposal .body2 > .row { margin-top: 4px; }
 .problem { border: 1px solid var(--bad-edge); background: var(--bad); border-radius: 10px; padding: 13px 16px; display: grid; gap: 10px; }
 .problem.limit { border-color: var(--warn-edge); background: var(--warn); }
 .thinking { display: flex; align-items: center; gap: 9px; color: var(--purple); font-size: 13px; }

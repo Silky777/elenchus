@@ -3,21 +3,22 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { App, Choice } from "../app.ts";
 import { ROOT } from "../config.ts";
-import type { Row } from "../db.ts";
+import { now, type Row } from "../db.ts";
 import { prefsOf } from "../prefs.ts";
 import type { AgentProcess, TurnResult } from "../providers/index.ts";
 import { AUTO, type Picked } from "../roster.ts";
 import { LARGE_PLAN, leaning, plannerNeed, type Demand, type Phase } from "../../shared/pick.ts";
-import { hoursInAll, questionsFor, tooCoarse, tooLarge, UNIT_HOURS, unitsFor } from "../../shared/plan.ts";
+import { hoursInAll, hoursOf, overAgreed, questionsFor, skillsIn, tooCoarse, tooLarge, UNIT_HOURS, unitsFor } from "../../shared/plan.ts";
 import { LEVELS } from "../../shared/rules.ts";
 import { ok, Refused, type Tool, type ToolResult } from "../tools.ts";
 import { inert } from "./brief.ts";
 import { chaptersOf, missingChapters, titleOf, type Covers } from "../../shared/book.ts";
 import { contentsOf, outlineOf } from "../sources/library.ts";
-import { askingOf, concrete, factsOf, planText, roundsLeft, saveOutline, saveUnit, setFacts, sizeOf, unitBefore, unitNow, unitText, type Covered, type NewStage, type NewUnit, type PlanFacts, type PlanQuestion } from "./plan.ts";
+import { askingOf, concrete, factsOf, planText, roundsLeft, saveOutline, saveUnit, setFacts, sizeOf, unitBefore, unitHours, unitNow, unitText, type Covered, type NewStage, type NewUnit, type PlanFacts, type PlanQuestion } from "./plan.ts";
 import { booksText } from "../sources/books.ts";
 import { learnerLines } from "../about.ts";
-import { skillsOf, stagesOf, unitsOf } from "./state.ts";
+import { drafted, type Op } from "./review.ts";
+import { openSession, skillsOf, stagesOf, unitsOf } from "./state.ts";
 import { LOOK_AT_PLAN, TUTOR_TOOLS, WRITE_UNIT, type Turn } from "./tools.ts";
 import type { Tutor } from "./tutor.ts";
 
@@ -70,10 +71,11 @@ const WRITE_AT_FIRST = 60;
 const AHEAD = 4;
 const WRITE_LATER = 12;
 const AT_ONCE = 3;
+const count = (skills: number) => (skills === 1 ? "one skill" : `${skills} skills`);
 /** Up to so many hours a plan is one stage. */
 const ONE_STAGE = 15;
 
-interface Job { busy: boolean; status: string; problem: string; reason: string; agent?: AgentProcess; stopped: boolean; picked?: Picked; phase?: Phase; /** Books whose chapters the planner was asked to find. */ unread: Set<number> }
+interface Job { busy: boolean; status: string; problem: string; reason: string; agent?: AgentProcess; stopped: boolean; picked?: Picked; phase?: Phase; /** Books whose chapters the planner was asked to find. */ unread: Set<number>; /** After a change that was agreed on: the one unit that may be written, and whether it has been. */ only?: number; written?: boolean }
 
 /**
  * Makes and revises learning plans. The code leads through the work and the database holds what is done,
@@ -136,6 +138,40 @@ export class Planner {
     setFacts(db, topicId, { books: [...new Set([...(factsOf(topic).books ?? []), ...books])] });
     if (topic.plan_state === "asking") return;
     this.start(topicId, stagesOf(db, topicId).length ? { ...o, wish: `Work ${titles.map((t) => `“${t}”`).join(" and ")} into the plan. Every chapter gets a place in it or a reason why it is left out, and what stands already isn't planned twice.` } : o);
+  }
+  /**
+   * The learner has decided about a proposal from the talk about the plan. The code makes exactly what it lists.
+   * The planner is only needed for the units that have to be written for it, and can't touch any other.
+   */
+  decide(topicId: number, changeId: number, yes: boolean) {
+    const { db } = this.app, topic = this.#topic(topicId), c = db.get("SELECT * FROM plan_changes WHERE id=? AND topic_id=?", changeId, topicId), job = this.#jobs.get(topicId);
+    if (!c) throw new Refused("This proposal doesn't exist any more.");
+    if (c.state !== "open") throw new Refused(c.state === "made" ? "This change is made already." : "You have declined this one. Ask for it again if you want it after all.");
+    const done = (state: "made" | "declined") => db.update("plan_changes", c.id, { state, decided_at: now() });
+    if (!yes) { done("declined"); this.app.topicChanged(topicId); return; }
+    if (openSession(db, topicId)?.mode === "assessment") throw new Refused("The plan can't change during an assessment.");
+    // While it writes for an earlier change, others can be made as well. During anything larger the plan is its own.
+    if (job?.busy && (!job.only || job.stopped)) throw new Refused("The planner is at work on the plan. Make this change when it is done.");
+    if (!job?.busy && topic.plan_state !== "ready") throw new Refused("The plan isn't finished. Let the planner go on first.");
+    const before = new Set(unitsOf(db, topicId).map((u) => u.id as number)), takes = new Map([...before].map((u) => [u, unitHours(db, topic, u)]));
+    let d: ReturnType<typeof drafted>;
+    try { d = drafted(db, topic, JSON.parse(c.ops) as Op[], c.why); } catch (e) { throw e instanceof Refused ? new Refused("The plan has changed since this was proposed, and it doesn't fit any more. Ask for it again.") : e; }
+    this.tutor.changed(topicId, () => db.tx(() => {
+      saveOutline(db, topicId, d.stages, "agent");
+      const units = unitsOf(db, topicId), facts = factsOf(this.#topic(topicId)), write = new Set<number>(), out = (u?: Row) => !!u && (u.state !== "later" || write.has(u.id));
+      // A new unit is written out where its neighbours are. Far ahead it waits like the others until the learner gets closer.
+      units.forEach((u, i) => { if (!before.has(u.id) && (!i || out(units[i - 1]) || units.slice(i + 1).some(out))) write.add(u.id); });
+      // What was agreed on is the whole change. New units share it, together with the time of those that go for them.
+      const fresh = units.filter((u) => !before.has(u.id)).length, gone = [...before].filter((u) => !units.some((x) => x.id === u)).reduce((n, u) => n + takes.get(u)!, 0);
+      const each = Math.max(UNIT_HOURS.least, (c.hours + gone) / (fresh || 1)), more = fresh ? 0 : c.hours / (d.rework.length || 1);
+      const only = [...[...write].map((unit) => ({ unit, how: "", hours: each })), ...d.rework.map((r) => ({ ...r, hours: Math.max(takes.get(r.unit)! + more, UNIT_HOURS.least) }))];
+      setFacts(db, topicId, { leftOut: d.leftOut, ...(facts.hours ? { hours: Math.max(0.5, facts.hours + c.hours) } : {}), only: [...(facts.only ?? []), ...only] });
+      done("made");
+    }));
+    db.event("plan", topicId, c.title);
+    if (this.busy(topicId) || !factsOf(this.#topic(topicId)).only?.length) return;
+    db.update("topics", topicId, { plan_state: "drafting" });
+    void this.#work(topicId, 0);
   }
   /** The place of the learner's unit in the plan. */
   #at(topicId: number) { const here = unitNow(this.app.db, this.#topic(topicId)); return unitsOf(this.app.db, topicId).findIndex((u) => u.id === here?.id); }
@@ -210,6 +246,11 @@ export class Planner {
 
     try {
       const facts = factsOf(topic());
+      if (facts.only?.length) {
+        await this.#agreed(topic, job, (s, text, demand) => { stage = s; return say(text, "write", () => !!job.written, demand); });
+        // The rest was in order before and hasn't been touched, so it isn't checked anew.
+        if (!facts.wish) { db.update("topics", topicId, { plan_state: "ready" }); return; }
+      }
       if (facts.wish) {
         stage = "Changing the plan";
         await say(`<app>\nThe plan is to be revised. The reason: ${inert(facts.wish)}\n${facts.notes?.length ? `The tutor noted:\n${facts.notes.map((n) => `- ${inert(n)}`).join("\n")}\n` : ""}Read the units that matter with look_at_plan. Change the outline with set_outline if stages or units change, and the skills with write_unit. New units get their skills in the next turn.\n</app>`, "revise");
@@ -254,6 +295,23 @@ export class Planner {
     }
   }
 
+  /** Writes the units that a change takes, one after the other. More can come in meanwhile. */
+  async #agreed(topic: () => Row, job: Job, say: (stage: string, text: string, demand: Demand) => Promise<void>) {
+    const { db } = this.app, rest = () => factsOf(topic()).only ?? [];
+    for (let idle = 0, next = rest()[0]; next; next = rest()[0]) {
+      const u = unitsOf(db, topic().id).find((x) => x.id === next.unit), { language } = factsOf(topic());
+      if (!u) { setFacts(db, topic().id, { only: rest().slice(1) }); continue; }
+      job.only = u.id;
+      job.written = false;
+      await say(`${next.how ? "Working over" : "Writing"} “${u.title}”`, `<app>\nThe learner went over the plan and agreed to a change. ${next.how
+        ? `Work over unit ${u.id} "${inert(u.title)}", and nothing else. What is to be different: ${inert(next.how)}\nRead it with look_at_plan first. Skills and steps that this doesn't concern keep their ids and their wording, because what was shown for them hangs on it.`
+        : `Unit ${u.id} "${inert(u.title)}" is new: ${inert(u.aim)}${this.#teaches(u)}\nRead its neighbours with look_at_plan, so that it joins them and repeats nothing. Write this unit, and nothing else.`} Then call write_unit once, with all of its skills.${next.hours ? ` The learner was told what it costs: the whole unit is to take about ${Math.round(next.hours)} hours with reading and practice. That is about ${count(skillsIn(next.hours, topic().target))} of five steps. Choose what carries the aim.` : ""}${language ? ` Write in this language: ${inert(language)}.` : ""}\n</app>`, u.demand);
+      if (job.written) idle = 0;
+      else if (++idle > 1) throw new Halt("error", "The planner stopped before the unit was written.");
+    }
+    job.only = undefined;
+  }
+
   /** What the planner is told about the questions it can still ask. */
   #scope(f: PlanFacts): string {
     const { left, most } = roundsLeft(f), had = f.answers?.length ? "The learner has answered your questions; the answers are above. " : "";
@@ -266,7 +324,8 @@ export class Planner {
   }
 
   #call(topic: Row, tool: Tool, a: any): ToolResult | Promise<ToolResult> {
-    const { db } = this.app;
+    const { db } = this.app, job = this.#jobs.get(topic.id);
+    if (job?.only && (["ask_learner", "set_outline", "name_chapters"].includes(tool.name) || (tool.name === "write_unit" && a.unit !== job.only))) throw new Refused(`Only unit ${job.only} is to be written now. The learner agreed to nothing else, so the rest of the plan stays as it is.`);
     switch (tool.name) {
       case "ask_learner": {
         const facts = factsOf(topic), { left, most } = roundsLeft(facts);
@@ -304,7 +363,11 @@ export class Planner {
         this.tutor.tools.readable(topic, a.reading);
         const covers = coversOf(unitsOf(db, topic.id).find((u) => u.id === a.unit)), silent = [...new Set(covers.map((c) => c.source))].find((id) => !(a.reading ?? []).some((r: any) => r.source === id));
         if (silent) throw new Refused(`This unit teaches from source ${silent}: ${covers.filter((c) => c.source === silent).map((c) => `${c.section} "${c.title}"`).join(", ")}. Give its reading: which sections, and whether they come before or after the learner has tried by themselves.`);
-        this.tutor.changed(topic.id, () => saveUnit(db, topic.id, a.unit, a as NewUnit & { skills: [] }, "agent"));
+        const agreed = job?.only ? factsOf(topic).only?.find((x) => x.unit === a.unit)?.hours : undefined, takes = hoursOf(a.skills.map((s: any) => s.steps.length), topic.target);
+        if (agreed && overAgreed(takes, agreed)) throw new Refused(`This would take about ${Math.round(takes)} hours, and the learner agreed to about ${Math.round(agreed)}. Keep what carries the aim of the unit, in about ${count(skillsIn(agreed, topic.target))} of five steps, and leave out the rest.`);
+        // After a change that was agreed on, title and aim are what the learner has seen.
+        this.tutor.changed(topic.id, () => saveUnit(db, topic.id, a.unit, { ...a, ...(job?.only ? { title: undefined, aim: undefined } : {}) } as NewUnit & { skills: [] }, "agent"));
+        if (job?.only) { const only = factsOf(this.#topic(topic.id)).only ?? [], at = only.findIndex((x) => x.unit === a.unit); setFacts(db, topic.id, { only: only.filter((_, i) => i !== at) }); job.written = true; }
         return ok(`Saved unit ${a.unit}: ${a.skills.length} skills, ${a.skills.reduce((n: number, s: any) => n + s.steps.length, 0)} steps.`);
       }
       case "look_at_plan": {

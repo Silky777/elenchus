@@ -22,6 +22,12 @@ export const SHARE = 0.6;
 export const hoursInAll = (questions: number) => hoursFor(questions) / SHARE;
 /** A plan is too coarse when its skills stand for less than a third of the time its author says the goal takes. Exercises and reading can fill the rest. */
 export const tooCoarse = (questions: number, hours: number) => hoursInAll(questions) < hours / 3;
+/** What skills with so many steps each take, with the reading and practice around them. */
+export const hoursOf = (steps: number[], target: number) => hoursInAll(steps.reduce((n, s) => n + questionsFor(s, target), 0));
+/** A usual skill has about five steps. */
+export const skillsIn = (hours: number, target: number) => Math.max(1, Math.round(hours / hoursOf([5], target)));
+/** Who agreed to so many hours doesn't get a plan that takes half as long again. */
+export const overAgreed = (hours: number, agreed: number) => hours > agreed * 1.5;
 /** What a unit can hold: less than three hours isn't a unit of its own, more than forty hides several. */
 export const UNIT_HOURS = { least: 3, most: 40 };
 /** How many units an outline of so many hours may have. */

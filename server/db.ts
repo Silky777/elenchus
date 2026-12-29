@@ -150,6 +150,12 @@ const MIGRATIONS = [
   `,
   // What a unit teaches of a book that the plan follows: [{source, section, title}].
   "ALTER TABLE units ADD COLUMN covers TEXT NOT NULL DEFAULT '[]'",
+  // What was proposed while the plan was talked over. Nothing of it happens before the learner agrees.
+  `
+  CREATE TABLE plan_changes(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics ON DELETE CASCADE, chat_id INTEGER NOT NULL, title TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', hours REAL NOT NULL DEFAULT 0,
+    ops TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, decided_at TEXT);
+  CREATE INDEX plan_changes_topic ON plan_changes(topic_id, state);
+  `,
 ];
 
 export type Row = Record<string, any>;

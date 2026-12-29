@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { del, patch, post } from "./api.ts";
+import { del, get, patch, post } from "./api.ts";
 import { Composer, type ComposerHandle } from "./composer.tsx";
 import { Editor } from "./editor/editor.tsx";
 import { RightPane } from "./pane.tsx";
@@ -16,13 +16,18 @@ export function TopicScreen({ id, chat }: { id: number; chat: number }) {
   const [open, setOpen] = useLocal("pane.open", "1"), [width, setWidth] = useLocal("pane.width", "410"), [wide, setWide] = useLocal("pane.wide", "0");
   const [atPlan, setAtPlan] = useLocal("pane.plan", "0"), side = useStore((s) => s.side === id), route = useStore((s) => s.route), composer = useRef<ComposerHandle>(null), [dialog, setDialog] = useState<"" | "finish" | "edit">("");
   useEffect(() => loadTopic(id, chat), [id, chat]);
-  // A chat that was deleted elsewhere leads back to the lessons.
-  const gone = !!row && chat > 0 && !row.chats.some((c) => c.id === chat);
-  useEffect(() => { if (gone) { forget(id, chat); go(chatPath(id)); } }, [gone]);
+  // A chat that was deleted elsewhere leads back to the lessons. One that was opened just now isn't in the list yet, but the server knows it.
+  const missing = !!row && chat > 0 && !row.chats.some((c) => c.id === chat);
+  useEffect(() => {
+    if (!missing) return;
+    let here = true;
+    void get(`/api/topics/${id}`).then((now: TopicView) => { if (here && !now.chats.some((c) => c.id === chat)) { forget(id, chat); go(chatPath(id)); } }, () => {});
+    return () => { here = false; };
+  }, [missing, id, chat]);
   useSpent(id);
   if (!t) return <div className="empty"><p>Opening</p></div>;
   // Beside a plan the pane stays closed until something is opened in it.
-  const plan = t.plan.state !== "none" && (!t.plan.ok || /\/plan\b/.test(route)), shown = (plan ? atPlan : open) === "1";
+  const plan = t.chatKind !== "plan" && t.plan.state !== "none" && (!t.plan.ok || /\/plan\b/.test(route)), shown = (plan ? atPlan : open) === "1";
   const toggle = () => { if (narrow()) set({ side: side ? 0 : id }); else (plan ? setAtPlan : setOpen)(shown ? "0" : "1"); };
   const head = <Head t={t} plan={plan} onDialog={setDialog} onPane={toggle} pane={shown} />;
   const dialogs = <>{dialog === "finish" && <Finish t={t} onClose={() => setDialog("")} />}{dialog === "edit" && <EditTopic t={t} onClose={() => setDialog("")} />}</>;
@@ -61,12 +66,13 @@ function Head({ t, onPane, pane, plan, onDialog }: { t: TopicView; onPane?: () =
   return (
     <div className="talk-head">
       {list}
-      {side && <span className="dim"><Icon name={t.chatKind === "teach" ? "teach" : "chat"} /></span>}
+      {side && <span className="dim"><Icon name={t.chatKind === "teach" ? "teach" : t.chatKind === "plan" ? "map" : "chat"} /></span>}
       <h2 title={side ? t.chatTitle || t.title : t.title}>{side ? t.chatTitle || (t.chatKind === "teach" ? "Teaching" : "New chat") : t.title}</h2>
       {side ? <span className="small faint cut long">{t.title}</span> : t.plan.state !== "none" && !t.plan.ok ? <span className="chip purple">Planning</span> : s && <span className="chip purple mode">{modeName(s.mode, !!s.stageId)}</span>}
       {s?.minutes && <Clock start={s.startedAt} minutes={s.minutes} />}
       {!side && t.plan.state !== "none" && t.plan.ok && <Select label="What to show" value={plan ? "plan" : "talk"} options={[["talk", "Lesson"], ["plan", "Plan"]]} onChange={(v) => go(`/topic/${t.id}${v === "plan" ? "/plan" : ""}`)} />}
       <span style={{ flex: 1 }} />
+      {t.chatKind === "plan" && <button className="btn sm" onClick={() => go(`/topic/${t.id}/plan`)}>Whole plan</button>}
       {!plan && !side && s && s.mode !== "diagnostic" && s.mode !== "assessment" && !t.live.busy && <button className="btn sm" onClick={() => (s.answers ? onDialog("finish") : void act(t.id, { type: "finish" }))}>Finish<span className="long">session</span></button>}
       <Popup className="down right" button={(open) => <IconButton name="dots" label="More" onClick={open} />}>
         {(close) => <>

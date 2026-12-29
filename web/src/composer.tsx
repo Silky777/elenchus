@@ -22,9 +22,9 @@ const PARTS: [string, IconName, string, string][] = [
 export function Composer({ t, handle, onFinish }: { t: TopicView; handle: Ref<ComposerHandle>; onFinish: () => void }) {
   const [text, setText] = useState(t.draft), [sure, setSure] = useState(""), [images, setImages] = useState<string[]>([]), [files, setFiles] = useState<{ id: number; title: string }[]>([]), [reading, setReading] = useState(""), [drop, setDrop] = useState(false), [draw, setDraw] = useState(false);
   const editor = useRef<EditorHandle>(null), file = useRef<HTMLInputElement>(null), save = useRef<ReturnType<typeof setTimeout>>(undefined), latest = useRef(text);
-  const q = t.question?.state === "open" ? t.question : null, busy = t.live.busy, mode = t.session?.mode, code = q?.format === "code", math = q?.format === "math", testing = mode === "assessment";
+  const q = t.question?.state === "open" ? t.question : null, busy = t.live.busy, mode = t.session?.mode, code = q?.format === "code", math = q?.format === "math", testing = mode === "assessment", review = t.chatKind === "plan";
   const quick = useStore((s) => s.app?.prefs.enter) === "send", auto = useStore((s) => s.app?.auto.tutor), side = t.chat > 0, additions = useStore((s) => s.additions?.list);
-  const own = useMemo(() => (testing ? [] : commandsFor(additions, t.id, !!q)), [additions, t.id, !!q, testing]);
+  const own = useMemo(() => (testing || review ? [] : commandsFor(additions, t.id, !!q)), [additions, t.id, !!q, testing]);
 
   useEffect(() => { setSure(""); if (q && !small() && document.activeElement === document.body) editor.current?.focus(); }, [q?.id]);
   // The draft is kept in the database, so that a closed window loses nothing.
@@ -86,7 +86,7 @@ export function Composer({ t, handle, onFinish }: { t: TopicView; handle: Ref<Co
       </div>}
       <div className={`composer ${drop ? "drop" : ""}`} onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrop(true); } }} onDragLeave={() => setDrop(false)} onDrop={() => setDrop(false)}>
         <Editor handle={editor} value={text} onChange={change} onSend={() => void send()} quick code={code} topicId={t.id} onFiles={(f) => void add(f)} slash={slash} label="Your answer" rows={3}
-          placeholder={`${q && t.chatKind !== "teach" ? (code ? "Write your code." : math ? "Your answer. Formulas go between dollar signs, like $x^2$." : "Your answer, in your own words.") : t.chatKind === "teach" ? "Explain it in your own words, from memory." : side ? "Ask, or say what is on your mind." : t.session ? "Write to the tutor." : "Say what you want to work on."} ${keys} sends it.`} />
+          placeholder={`${q && t.chatKind !== "teach" ? (code ? "Write your code." : math ? "Your answer. Formulas go between dollar signs, like $x^2$." : "Your answer, in your own words.") : t.chatKind === "teach" ? "Explain it in your own words, from memory." : review ? "Ask anything about the plan. Nothing changes until you agree to it." : side ? "Ask, or say what is on your mind." : t.session ? "Write to the tutor." : "Say what you want to work on."} ${keys} sends it.`} />
         {images.length > 0 && <div className="shots" style={{ margin: "0 14px 6px" }}>{images.map((f) => <button key={f} title="Remove this picture" onClick={() => setImages(images.filter((x) => x !== f))}><img src={`/api/images/${f}`} alt="Attached picture" style={{ maxHeight: 70 }} /></button>)}</div>}
         {(files.length > 0 || reading) && <div className="chips" style={{ margin: "0 14px 6px" }}>{files.map((f) => <button key={f.id} className="chip" title="Don't send it. It stays in the library." onClick={() => setFiles(files.filter((x) => x !== f))}><Icon name="clip" size={12} /><span>{f.title}</span><Icon name="close" size={11} /></button>)}{reading && <span className="chip purple"><span className="dot work" /><span>Reading {reading}</span></span>}</div>}
         <div className="foot">

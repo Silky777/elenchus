@@ -13,6 +13,7 @@ const { spend } = await import("../../server/progress.ts");
 const { copySource, fromFile, pasted, store } = await import("../../server/sources/library.ts");
 const { addMark } = await import("../../server/sources/books.ts");
 const { book, makePdf } = await import("../zip.ts");
+const { propose } = await import("../../server/tutor/review.ts");
 
 const db = openDb(), tutor = new Tutor(new App(db));
 if (db.get("SELECT 1 FROM topics")) throw new Error("There is something in this folder already.");
@@ -83,6 +84,14 @@ const aside = tutor.open(id, { kind: "talk", title: "Is a p-value a likelihood?"
 say(aside, "learner", "answer", "Is a p-value the same as the likelihood of the hypothesis?");
 say(aside, "tutor", "say", "Before I say anything: what would you have to *assume* to work out a p-value at all?", { provider: "codex", account: "Codex", model: "", auto: true, why: "Answers here are plainly right or wrong" });
 say(teach, "tutor", "say", "Hi, I have a test result in my hand and I'm scared. It says positive. So I have it, right?", { provider: "claude", account: "Claude", model: "", auto: true, why: "Here a wrong answer can look right" });
+
+// The plan as a whole, questioned: one change was made, one declined, one waits.
+const talk = tutor.open(id, { kind: "plan" }), by = { provider: "claude", account: "Claude", model: "", auto: true, why: "It answers for the whole plan" };
+const proposal = (p: Parameters<typeof propose>[3], state = "open") => { const card = propose(db, db.get("SELECT * FROM topics WHERE id=?", id)!, talk, p); db.run("UPDATE plan_changes SET state=? WHERE id=?", state, card.id); return card; };
+say(talk, "learner", "ask", "Why does computation come last? In the course I looked at, sampling is in week two.", {}, -28);
+say(talk, "tutor", "say", "Because **Posterior checks** asks you to judge a sampler's result, and that takes a posterior you have worked out by hand first. The course you mean can start earlier since it treats the sampler as a black box.\n\nThe price is that you see no real data for about six weeks. That is the weakest point of this order.", { ...by, cards: [proposal({ title: "A first look at sampling early on", why: "You would meet real data in the second week, before you know why sampling works.", hours: 4, changes: [{ do: "add_unit", after: units[0], title: "A sampler as a black box", aim: "Run one on real data and say what comes out, without yet asking why" }] }, "made")] }, -27);
+say(talk, "learner", "ask", "And what could I leave out?", {}, -20);
+say(talk, "tutor", "say", "Less than one would hope. Two places are open to argument.", { ...by, cards: [proposal({ title: "Leave out the shrinkage by hand", why: "You can use partial pooling without deriving its factor. You would then have to take it on trust.", hours: -3, changes: [{ do: "rework_unit", unit: units[3], how: "Leave out the derivation of the shrinkage factor, and keep when to pool and when not to" }] }, "declined"), proposal({ title: "Merge the joint densities into pooling", why: "It saves a week. What a joint density looks like would then be met only where it is needed.", hours: -6, changes: [{ do: "remove_unit", unit: units[2] }, { do: "change_unit", unit: units[3], title: "Several unknowns and partial pooling", aim: "Joint densities where they are needed, and groups that inform each other" }] })] }, -19);
 
 // A plan that begins with questions.
 const asks = tutor.create({ title: "Build a wooden sailing boat", goal: "A dinghy of about four metres that I trust with my children in it", plan: true });

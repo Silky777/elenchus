@@ -13,6 +13,7 @@ import { searchArxiv, searchWikipedia } from "../sources/search.ts";
 import { assessmentStep, coverage, diagnosticLimits, diagnosticStep, dueLines, inert } from "./brief.ts";
 import { concrete, factsOf, MOST_SKILLS, nextSkill, planText, saveMap, saveUnit, setFacts, showSteps, unitNow, unitText } from "./plan.ts";
 import { below, checksOf, dropOpen, missesOf, needsOf, openSession, setFocus, skillsOf, skillView, stageReadiness, stagesOf, stateOf, stepsLeft, stepsOf, toCheck, topicIn, unitsOf } from "./state.ts";
+import { DOES, propose, type Op } from "./review.ts";
 import { noteTitle } from "../../shared/markup.ts";
 
 /** What one tutor turn has done so far. */
@@ -220,6 +221,30 @@ export const TUTOR_TOOLS: Tool[] = [
     description: "File an idea for improving the app itself, from a real problem in this session. At most one per session.",
     input: z.object({ title: z.string().min(5).max(90), problem: z.string().min(10), idea: z.string().min(10) }),
   },
+];
+
+/** For the chat in which the whole plan is talked over. Nothing here writes to the plan. */
+export const REVIEW_TOOLS: Tool[] = [
+  {
+    name: "propose_change",
+    description: "Put a change of the plan in front of the learner, who agrees to it or not. Nothing changes before that, and then exactly this. One matter for each proposal.",
+    input: z.object({
+      title: z.string().min(5).max(120).describe("What it is, in a few words"),
+      why: z.string().min(15).max(500).describe("To the learner: what gets better by it, and what it costs"),
+      hours: z.number().min(-2000).max(2000).describe("About how many hours of work it adds, or saves when negative. 0 if none"),
+      changes: z.array(z.object({
+        do: z.enum(DOES).describe("rework_unit: the planner writes the skills of one unit anew by what you say in `how`. The others are made as you write them"),
+        unit: z.number().int().optional().describe("Id of the unit. Not for add_unit"),
+        stage: z.number().int().optional().describe("Id of the stage: for change_stage and move_stage, or to put a unit at its beginning"),
+        after: z.number().int().optional().describe("For add_unit, move_unit and move_stage: the id of what it comes after. Leave it out for the beginning"),
+        title: z.string().max(140).optional(), aim: z.string().max(400).optional().describe("For a unit: what it is for and how far it goes. The learner reads it, so don't write about them as someone else"), outcome: z.string().max(500).optional().describe("For a stage"),
+        how: z.string().max(1000).optional().describe("For rework_unit, and the learner reads it: what is to be different, concretely enough that someone else can do it"),
+        covers: z.array(z.object({ source: z.number().int(), sections: z.array(z.string()).min(1).max(60) })).max(4).optional().describe("For add_unit when the plan follows a book: the sections it teaches"),
+      })).min(1).max(6),
+    }),
+  },
+  LOOK_AT_PLAN,
+  ...TUTOR_TOOLS.filter((t) => ["note_for_planner", "skill_history", "search_conversations", "read_notes", "search_library", "read_source", "request_book", "remember_about_learner"].includes(t.name)),
 ];
 
 type Args = Record<string, any>;
@@ -529,6 +554,11 @@ export class TutorTools {
     setFacts(this.app.db, topic.id, { notes: [...(factsOf(this.app.db.get("SELECT plan FROM topics WHERE id=?", topic.id)!).notes ?? []), a.text.trim()].slice(-12) });
     turn.cards.push({ type: "plannote", text: a.text.trim() });
     return ok("Kept for the planner. The learner sees it on the plan and decides when to revise it.");
+  }
+  propose_change(turn: Turn, a: Args, topic: Row): ToolResult {
+    const card = propose(this.app.db, topic, turn.chat, a as { title: string; why: string; hours: number; changes: Op[] });
+    turn.cards.push(card);
+    return ok(`The learner sees the proposal below your text and decides. Nothing has changed yet.${card.notes.length ? `\nThe proposal also tells them: ${card.notes.join(" ")}` : ""}`);
   }
   skill_history(_: Turn, a: Args, topic: Row): ToolResult {
     const { db } = this.app, s = this.skill(topic, a.skill);

@@ -110,11 +110,13 @@ export function tutorNeed(m: Moment): Need {
   return base;
 }
 
-export type Phase = "outline" | "write" | "check" | "revise";
+/** `review`: someone asks about the plan and waits for the answer. */
+export type Phase = "outline" | "write" | "check" | "revise" | "review";
 /** A plan with more units than this is worth handing over between its phases. */
 export const LARGE_PLAN = 6;
 export function plannerNeed(phase: Phase, o: { units: number; demand: Demand }): Need {
   if (phase === "write") return o.demand === 1 ? { power: 2, care: 2, why: "Writes the units" } : { power: 3, care: 2, why: "Writes the units" };
+  if (phase === "review") return { power: o.units > LARGE_PLAN ? 4 : 3, care: 2, why: "It answers for the whole plan", quick: true };
   if (phase === "check") return o.units > LARGE_PLAN ? { power: 4, care: 3, why: "Checks the whole plan", counts: true } : { power: 3, care: 2, why: "Checks the plan" };
   return { power: 4, care: 3, why: phase === "outline" ? "The outline decides everything after it" : "Changes the plan", counts: true };
 }

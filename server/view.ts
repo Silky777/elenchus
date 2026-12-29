@@ -9,6 +9,7 @@ import type { Tutor } from "./tutor/tutor.ts";
 import { noteTitle } from "../shared/markup.ts";
 import { isDue, LEVELS } from "../shared/rules.ts";
 import { covered } from "./params.ts";
+import { changesOf } from "./tutor/review.ts";
 import { chatsOf, LESSONS, openQuestion, openSession, readiness, skillsOf, skillView, skillViews, stageReadiness, stagesOf, stepsOf, topicIn, unitsOf } from "./tutor/state.ts";
 import { paceOf } from "../shared/plan.ts";
 import { wantsOf } from "./sources/books.ts";
@@ -77,7 +78,7 @@ export function topicView(app: App, tutor: Tutor, planner: Planner, id: number, 
   const messages = db.all(`SELECT * FROM messages WHERE topic_id=? AND ${inChat} ORDER BY id DESC LIMIT ?`, id, id, chat || null, PAGE).reverse();
   const open = openQuestion(db, id, chat), facts = factsOf(t), planned = t.plan_state !== "none";
   return {
-    ...row, chat, chatKind: (room?.kind ?? "lessons") as "lessons" | "talk" | "teach", chatTitle: (room?.title ?? "") as string,
+    ...row, chat, chatKind: (room?.kind ?? "lessons") as "lessons" | "talk" | "teach" | "plan", chatTitle: (room?.title ?? "") as string,
     // While the lessons are in an assessment, nothing else is open.
     held: !!chat && row.mode === "assessment",
     // Material stays covered while any chat of the topic waits for an answer from memory.
@@ -92,7 +93,7 @@ export function topicView(app: App, tutor: Tutor, planner: Planner, id: number, 
     session: session ? { id: session.id as number, mode: session.mode as string, stageId: session.stage_id as number | null, startedAt: session.started_at as string, pending: !!session.pending, minutes: session.minutes as number | null, answers: db.get("SELECT count(*) n FROM messages WHERE session_id=? AND kind='answer'", session.id)!.n as number } : null,
     messages: messages.map((m) => messageView(db, m)), more: messages.length === PAGE,
     question: open ? questionView(db, open) : null,
-    live, wants: wantsOf(db, id),
+    live, wants: wantsOf(db, id), changes: changesOf(db, id),
     misconceptions: db.all("SELECT m.id, m.belief, m.state, m.resolution, s.title skill FROM misconceptions m LEFT JOIN skills s ON s.id=m.skill_id WHERE m.topic_id=? ORDER BY m.state, m.id DESC", id),
     sources: sourcesOf(db, id), readings: db.all("SELECT * FROM readings WHERE topic_id=? AND state='assigned' ORDER BY id DESC", id),
     notes: notesOf(db, id), cards, manner: t.manner as string,

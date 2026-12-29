@@ -25,7 +25,7 @@ import { Planner } from "./tutor/planner.ts";
 import { load, store } from "./sources/library.ts";
 import { callTool, describe, Refused } from "./tools.ts";
 import { openQuestions, openSession } from "./tutor/state.ts";
-import { Tutor, type Act } from "./tutor/tutor.ts";
+import { CHAT_KINDS, Tutor, type Act } from "./tutor/tutor.ts";
 import { exportTopic, olderMessages, skillEvidence, slim, topicRow, topicView } from "./view.ts";
 import { RESTART, Workshop } from "./workshop/workshop.ts";
 
@@ -116,7 +116,7 @@ r.on("GET", "/api/topics/:id/older", ({ params, query }) => { const at = topic(p
 
 // Other chats next to the lessons
 r.on("POST", "/api/topics/:id/chats", ({ params, body }) => {
-  const at = topic(params[0]).id, chat = tutor.open(at, { kind: body.kind === "teach" ? "teach" : "talk", title: String(body.title ?? ""), skill: Number(body.skill) || undefined });
+  const at = topic(params[0]).id, chat = tutor.open(at, { kind: CHAT_KINDS.find((k) => k === body.kind), title: String(body.title ?? ""), skill: Number(body.skill) || undefined });
   // The pupil speaks first. In a talk the learner does.
   if (body.kind === "teach") tutor.act(at, { type: "go" }, chat);
   return { id: chat };
@@ -153,6 +153,8 @@ r.on("POST", "/api/topics/:id/plan", ({ params, body }) => {
   planner.start(t.id, { choice, wish: body.wish === undefined ? undefined : text(body.wish, 4000), asking: body.asking });
   return {};
 });
+/** A proposal from the talk about the plan. */
+r.on("POST", "/api/topics/:id/changes/:change", ({ params, body }) => { planner.decide(topic(params[0]).id, id(params[1]), body.yes === true); return {}; });
 /** The plan is to follow books or texts that are in the library. */
 r.on("POST", "/api/topics/:id/plan/books", ({ params, body }) => {
   const t = topic(params[0]), books = (Array.isArray(body.books) ? body.books : []).map(Number).filter(Number.isInteger);

@@ -23,7 +23,7 @@ export function ChatsPane({ t, chat, plan }: { t: TopicRow; chat: number; plan: 
 
 /** Other chats need something to talk about: a map or a plan the learner has agreed to. */
 const ready = (t: TopicRow) => t.skills > 0 && (t.plan.state === "none" || t.plan.ok) && t.mode !== "assessment";
-export const openChat = (topicId: number, o: { kind: "talk" | "teach"; skill?: number }) => attempt(async () => { const { id } = await post(`/api/topics/${topicId}/chats`, o); go(chatPath(topicId, id)); });
+export const openChat = (topicId: number, o: { kind: "talk" | "teach" | "plan"; skill?: number }) => attempt(async () => { const { id } = await post(`/api/topics/${topicId}/chats`, o); if (o.kind === "plan") localStorage.setItem(`pane.${topicId}`, "map"); go(chatPath(topicId, id)); });
 
 export function NewChat({ t }: { t: TopicRow }) {
   const [teach, setTeach] = useState(false);
@@ -33,6 +33,7 @@ export function NewChat({ t }: { t: TopicRow }) {
       <Popup className="down kinds" button={(open) => <IconButton name="plus" label="New chat in this topic (Alt+Enter)" onClick={open} />}>{(close) => <>
         <button className="item two" onClick={() => { close(); void openChat(t.id, { kind: "talk" }); }}><Icon name="chat" /><span><b>New chat</b><span className="small dim">Ask, try something out or follow a side road. It knows your plan and your library.</span></span></button>
         <button className="item two" onClick={() => { close(); setTeach(true); }}><Icon name="teach" /><span><b>Teach it</b><span className="small dim">You explain, and the tutor plays someone who doesn't know it yet and asks back.</span></span></button>
+        {t.plan.state !== "none" && <button className="item two" onClick={() => { close(); void openChat(t.id, { kind: "plan" }); }}><Icon name="map" /><span><b>Question the plan</b><span className="small dim">Go over it as a whole: its order, its depth, what is missing. It stays as it is until you agree to a change.</span></span></button>}
       </>}</Popup>
       {teach && <TeachDialog topicId={t.id} onClose={() => setTeach(false)} />}
     </>
@@ -78,5 +79,5 @@ function ChatDot({ c, on, lessons, planning }: { c: ChatRow; on: boolean; lesson
   if (c.busy || (lessons && planning)) return <span className="dot work" />;
   if (c.problem) return <span className="dot bad" />;
   if (c.waiting && !on && c.state === "open") return <span className="dot need" title="A question is waiting" />;
-  return <span className="faint"><Icon name={lessons ? "today" : c.kind === "teach" ? "teach" : "chat"} size={13} /></span>;
+  return <span className="faint"><Icon name={lessons ? "today" : c.kind === "teach" ? "teach" : c.kind === "plan" ? "map" : "chat"} size={13} /></span>;
 }

@@ -26,6 +26,7 @@ A long-horizon Socratic learning app. It runs on the user's own Claude, Codex, A
 | `server/tutor/tools.ts` | The tutor's tools. **The teaching rules are enforced here**, not only asked for in the prompt. |
 | `shared/plan.ts` | How big a plan is: questions, hours, when it is too coarse or too large, what a checkpoint samples. |
 | `server/tutor/planner.ts` | Makes and revises learning plans. The code leads the planner agent through questions, outline, units and a check. Every part is saved at once, so any account can go on after an interruption. |
+| `server/tutor/review.ts` | Talking the whole plan over (`chats.kind = 'plan'`): what whoever answers there reads, and the changes they can propose. `Planner.decide` makes one when the learner agrees. |
 | `server/tutor/plan.ts` | Reading and writing plans: stages, units, skills, steps. Keeps history when a plan changes. Turns a plan into text for agents. |
 | `server/tutor/state.ts` | Reads levels, steps, open questions and what a checkpoint or the final assessment still needs. |
 | `server/tutor/brief.ts` | Text the tutor receives: the brief for a fresh conversation, and what happened in each turn. |
@@ -40,7 +41,7 @@ A long-horizon Socratic learning app. It runs on the user's own Claude, Codex, A
 | `server/view.ts` | Read-only shapes for the page. The page's types come from here. |
 | `docs/` | `guide.md` explains the app to those who use it; `README.md` is the short way in. |
 | `launcher/start.mjs` | Starts the app, restarts it after an update, undoes an update that doesn't start. |
-| `prompts/` | Instructions for the agents: tutor, planner, librarian, maker, scout, builder. `janestreet/` holds the original skill and its licence; keep both. |
+| `prompts/` | Instructions for the agents: tutor, planner, review (questions about the plan), librarian, maker, scout, builder. `janestreet/` holds the original skill and its licence; keep both. |
 | `web/src/` | The page: React, one stylesheet (`style.css`), no component library. |
 | `web/src/editor/` | The one place to write in: CodeMirror that shows Markdown while it is written. `grammar.ts` parses Obsidian's additions, `preview.tsx` draws, `keys.ts` has shortcuts and completion. |
 | `web/src/markdown.tsx`, `obsidian.ts` | Shows finished Markdown the way Obsidian does. |
@@ -58,6 +59,7 @@ A long-horizon Socratic learning app. It runs on the user's own Claude, Codex, A
 - **A plan is as deep as its goal.** Size and concreteness are checked in code (`unitsFor`, `tooCoarse`, `concrete`), not only asked for in the prompt. A skill can't reach level 4 while one of its steps hasn't been shown.
 - **Learned means able to teach it.** Level 5 is the default goal, and teaching is practised in chats of its own (`chats.kind = 'teach'`) where the tutor plays someone who doesn't know the subject.
 - **A plan that follows a book has all of it.** Every chapter is covered by a unit or left out with a reason that the learner reads (`missingChapters`), and a unit that covers a chapter reads from it. The order and the exercises are the book's.
+- **Questioning the plan doesn't change it.** The chat about the plan has no tool that writes to it. A proposal lists its changes, the code makes exactly those when the learner agrees (`drafted`), and the planner may then write only the units it names (`Job.only`), within the hours the learner was told (`overAgreed`), without checking the rest anew.
 - **What the learner worked on is never lost.** An agent can't remove such units or skills. When the learner does, the answers stay in the database.
 - **Help is recorded.** Hints, explanations and open sources lower what an answer can prove. A new feature that shows the learner an answer, a hint or a source while a question is open has to record it (`tellings`, `questions.aided`, `questions.opened_book`, `topics.read_at`).
 - **Whatever could answer an open question is covered while it waits**: sources, notes, cards, tools that show material, and search hits of that topic (`server/params.ts`). Opening it is allowed and recorded.

@@ -1,6 +1,6 @@
 import { now, type Db, type Row } from "../db.ts";
 import { Refused } from "../tools.ts";
-import { ASKING, hoursInAll, questionsFor, questionsLeft, sample, vague, weeksLeft, type Asking } from "../../shared/plan.ts";
+import { ASKING, hoursInAll, hoursOf, questionsFor, questionsLeft, sample, vague, weeksLeft, type Asking } from "../../shared/plan.ts";
 import { LEVELS } from "../../shared/rules.ts";
 import { checksOf, skillsOf, skillView, stagesOf, stepsOf, unitsOf } from "./state.ts";
 
@@ -22,6 +22,8 @@ export interface PlanFacts {
   questions?: PlanQuestion[]; answers?: { question: string; answer: string }[];
   /** The books that the plan follows chapter by chapter, and the chapters it leaves out. */
   books?: number[]; leftOut?: (Covered & { why: string })[];
+  /** Units to be written or worked over by themselves, after the learner agreed to a change. */
+  only?: { unit: number; how: string; /** What it may take, by what the learner was told. */ hours?: number }[];
   wish?: string; notes?: string[]; problem?: string; choice?: { accountId: string; model: string; effort: string } | null;
 }
 export const factsOf = (topic: Row): PlanFacts => JSON.parse(topic.plan || "{}");
@@ -111,7 +113,10 @@ export function saveMap(db: Db, topicId: number, units: (NewUnit & { later?: boo
   });
 }
 
-const worked = (db: Db, unitId: number) => !!db.get("SELECT 1 FROM checks c JOIN skills s ON s.id=c.skill_id WHERE s.unit_id=? AND s.retired=0 LIMIT 1", unitId);
+/** What a unit takes from beginning to end, as it is written now. */
+export const unitHours = (db: Db, topic: Row, unitId: number) => hoursOf(db.all("SELECT count(x.id) n FROM skills s LEFT JOIN steps x ON x.skill_id=s.id WHERE s.unit_id=? AND s.retired=0 GROUP BY s.id", unitId).map((r) => r.n as number), topic.target);
+/** Something in it was answered already. */
+export const worked = (db: Db, unitId: number) => !!db.get("SELECT 1 FROM checks c JOIN skills s ON s.id=c.skill_id WHERE s.unit_id=? AND s.retired=0 LIMIT 1", unitId);
 
 /** The unit that stands already for one in a new outline: the same id, or else the same title. */
 export const unitBefore = (old: Row[], u: NewUnit) => old.find((o) => o.id === u.id) ?? old.find((o) => same(o.title, u.title));

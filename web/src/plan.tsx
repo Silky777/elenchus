@@ -7,8 +7,9 @@ import { Editor } from "./editor/editor.tsx";
 import { Graph } from "./graph.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import { attempt, go, useKept, useStore } from "./store.ts";
+import { attempt, chatPath, go, keyOf, useKept, useStore } from "./store.ts";
 import type { TopicView } from "./types.ts";
+import { openChat } from "./chats.tsx";
 import { accountLine, act, Dialog, IconButton, Meter, ModelPicker, openSource, plural, Select, showIn, useChoiceNames } from "./ui.tsx";
 
 type Unit = TopicView["units"][number];
@@ -55,7 +56,7 @@ function Making({ t }: { t: TopicView }) {
   );
   if (t.plan.state === "drafting") return <Halted t={t} start={canStart && start} />;
   if (first) return (
-    <div className="card making"><div className="row wrap"><div style={{ flex: "1 1 300px" }}><b>Your plan is ready to look at</b><div className="small dim">Change what doesn't fit. Then a few questions find the place where you should start in it.</div></div>{start}</div></div>
+    <div className="card making"><div className="row wrap"><div style={{ flex: "1 1 300px" }}><b>Your plan is ready to look at</b><div className="small dim">Question it, and change what doesn't fit. Then a few questions find the place where you should start in it.</div></div>{start}</div></div>
   );
   return null;
 }
@@ -114,13 +115,14 @@ function Questions({ t }: { t: TopicView }) {
   );
 }
 
-// ── The way as a whole// ── The way as a whole ────────────────────────────────────────────────────
+// ── The way as a whole ────────────────────────────────────────────────────
 
 const about = (n: number) => { const to = n < 20 ? 1 : n < 100 ? 5 : n < 1000 ? 10 : 100; return (Math.round(n / to) * to).toLocaleString(); };
 const long = (weeks: number) => (weeks < 2 ? "a week or two" : weeks < 10 ? `about ${Math.round(weeks)} weeks` : weeks < 104 ? `about ${Math.round(weeks / 4.35)} months` : `about ${(weeks / 52).toFixed(weeks < 260 ? 1 : 0).replace(".0", "")} years`);
 
 function Overview({ t }: { t: TopicView }) {
   const s = t.size!, begun = t.plan.ok && s.left < s.questions, [wish, setWish] = useState(""), [open, setOpen] = useState(false);
+  const waiting = t.changes.filter((c) => c.state === "open"), question = t.plan.state !== "asking" && t.mode !== "assessment" && <button className="btn sm" title="Ask why it is the way it is, what is missing or what you could leave out. Nothing changes by asking." onClick={() => void openChat(t.id, { kind: "plan" })}><Icon name="chat" size={13} />Question the plan</button>;
   const change = () => attempt(async () => { await post(`/api/topics/${t.id}/plan`, { wish }); setWish(""); setOpen(false); });
   return (
     <section style={{ display: "grid", gap: 12 }}>
@@ -135,10 +137,35 @@ function Overview({ t }: { t: TopicView }) {
       {t.planner.books.length > 0 && <Follows t={t} />}
       {t.planner.basis && <details><summary className="small">What the plan rests on</summary><div className="small dim"><Markdown text={t.planner.basis} /></div></details>}
       {t.planner.notes.length > 0 && <div className="card"><Icon name="flag" /><div className="body2"><b>The tutor has notes for the planner</b>{t.planner.notes.map((n) => <div className="small dim" key={n}>{n}</div>)}</div>{!t.planner.busy && <button className="btn sm" onClick={() => void attempt(() => post(`/api/topics/${t.id}/plan`, { wish: "Work in the tutor's notes." }))}>Revise the plan</button>}</div>}
+      {waiting.length > 0 && <div className="card"><Icon name="flag" /><div className="body2"><b>{plural(waiting.length, "proposed change")} {waiting.length === 1 ? "waits" : "wait"} for you</b><div className="small dim">{waiting.length === 1 ? "It came" : "They came"} up when you talked the plan over. Nothing changes until you decide.</div></div><button className="btn sm" onClick={() => go(chatPath(t.id, waiting[0].chat))}>Look at {waiting.length === 1 ? "it" : "them"}</button></div>}
+      {(t.planner.busy || t.plan.state !== "ready") && question && <div className="row">{question}</div>}
       {!t.planner.busy && t.plan.state === "ready" && (open
-        ? <div style={{ display: "grid", gap: 8 }}><Editor field autoFocus rows={3} topicId={t.id} value={wish} onChange={setWish} onSend={() => { if (wish.trim()) void change(); }} placeholder="For example: go deeper into proofs, leave out the history, I only have three months" label="What should be different" /><div className="row wrap"><button className="btn sm go" disabled={!wish.trim()} onClick={() => void change()}>Change the plan</button><button className="btn sm plain" onClick={() => setOpen(false)}>Cancel</button><span className="small faint">What you have already worked on stays.</span></div></div>
-        : <div className="row"><button className="btn sm" onClick={() => setOpen(true)}>Ask for a change</button></div>)}
+        ? <div style={{ display: "grid", gap: 8 }}><Editor field autoFocus rows={3} topicId={t.id} value={wish} onChange={setWish} onSend={() => { if (wish.trim()) void change(); }} placeholder="For example: go deeper into proofs, leave out the history, I only have three months" label="What should be different" /><div className="row wrap"><button className="btn sm go" disabled={!wish.trim()} onClick={() => void change()}>Change the plan</button><button className="btn sm plain" onClick={() => setOpen(false)}>Cancel</button><span className="small faint">The planner goes over the whole plan for it and may change other parts too. What you have worked on stays.</span></div></div>
+        : <div className="row wrap">{question}<button className="btn sm" title="The planner revises the plan by what you say" onClick={() => setOpen(true)}>Have it revised</button></div>)}
     </section>
+  );
+}
+
+export interface Proposed { id: number; title: string; why: string; hours: number; lines: { what: string; more: string }[]; notes: string[] }
+/** A change that came up while the plan was talked over. It is made when the learner says so, and nothing else with it. */
+export function ChangeCard({ topicId, chat, c }: { topicId: number; chat: number; c: Proposed }) {
+  const t = useStore((s) => s.topics[keyOf(topicId, chat)]), [busy, setBusy] = useState(false), state = t?.changes.find((x) => x.id === c.id)?.state;
+  // The change itself is made at once. The skills of a unit are written after it.
+  const unit = /“(.+)”/.exec(t?.planner.busy ? t.planner.status : "")?.[1], writing = state === "made" && !!unit && c.lines.some((l) => l.what.includes(`“${unit}”`));
+  const decide = async (yes: boolean) => { setBusy(true); await attempt(() => post(`/api/topics/${topicId}/changes/${c.id}`, { yes })); setBusy(false); };
+  const hours = Math.abs(c.hours), much = hours >= 1 ? `about ${plural(Math.round(hours), "hour")}` : "less than an hour";
+  return (
+    <div className={`card proposal ${state ?? ""}`}><Icon name={state === "made" ? "check" : "map"} /><div className="body2">
+      <b>{c.title}</b><div className="small dim"><Markdown text={c.why} /></div>
+      <ul>{c.lines.map((l, i) => <li key={i}>{l.what}{l.more && <div className="small dim">{l.more}</div>}</li>)}</ul>
+      {state === "open" && c.notes.map((n) => <div key={n} className="small amber">{n}</div>)}
+      <div className="row wrap">
+        {state === "open" && <><button className="btn sm go" disabled={busy} onClick={() => void decide(true)}>Make this change</button><button className="btn sm plain" disabled={busy} onClick={() => void decide(false)}>Leave it as it is</button></>}
+        {state === "made" && <>{writing ? <span className="small purple">The planner writes the skills of “{unit}”</span> : <span className="small mint">Changed</span>}<button className="btn sm plain" onClick={() => go(`/topic/${topicId}/plan`)}>Look at the plan</button></>}
+        {state === "declined" && <span className="small faint">You left it as it is</span>}
+        <span className="small faint">{c.hours ? `${c.hours > 0 ? "Adds" : "Saves"} ${much}` : state === "open" ? "Takes no more time" : ""}</span>
+      </div>
+    </div></div>
   );
 }
 
@@ -148,7 +175,7 @@ function Follows({ t }: { t: TopicView }) {
   if (!books.length) return null;
   return (
     <div className="card"><span style={{ marginTop: 2 }}><Icon name="book" /></span><div className="body2"><div>It goes through {books.map((s, i) => <span key={s.id}>{i > 0 && " and "}<button className="link" onClick={() => openSource(t.id, s.id)}>{s.title}</button></span>)}, chapter by chapter.</div>
-      {out.length > 0 && <details><summary className="small">{plural(out.length, "chapter")} left out</summary><ul className="small dim">{out.map((c) => <li key={`${c.source}${c.section}`}><button className="link" onClick={() => openSource(t.id, c.source, c.section)}>{c.title}</button>. {c.why}</li>)}</ul><p className="small faint">If you want one of them after all, ask for a change.</p></details>}</div></div>
+      {out.length > 0 && <details><summary className="small">{plural(out.length, "chapter")} left out</summary><ul className="small dim">{out.map((c) => <li key={`${c.source}${c.section}`}><button className="link" onClick={() => openSource(t.id, c.source, c.section)}>{c.title}</button>. {c.why}</li>)}</ul><p className="small faint">If you want one of them after all, question the plan and ask for it.</p></details>}</div></div>
   );
 }
 

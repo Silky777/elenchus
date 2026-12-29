@@ -7,13 +7,14 @@ import { PROVIDER_NAME, type AgentProcess, type TurnResult } from "../providers/
 import { AUTO, type Picked } from "../roster.ts";
 import { prefsOf } from "../prefs.ts";
 import { Refused } from "../tools.ts";
-import { CALM, leaning, tutorNeed, type Demand, type Moment, type Need } from "../../shared/pick.ts";
+import { CALM, leaning, plannerNeed, tutorNeed, type Demand, type Moment, type Need } from "../../shared/pick.ts";
 import { syncCards } from "../cards.ts";
 import { additionBy } from "../additions/additions.ts";
 import { brief, turnText } from "./brief.ts";
 import { askingOf, saveMap, saveUnit, scopeFor, setFacts, type NewSkill, type NewUnit } from "./plan.ts";
 import { chatsOf, dropOpen, LESSONS, missesOf, openQuestion, openSession, planOpen, readiness, setFocus, skillsOf, stageReadiness, stagesOf, topicIn, unitsOf } from "./state.ts";
-import { namedSkills, TUTOR_TOOLS, TutorTools, type Turn } from "./tools.ts";
+import { reviewBrief, reviewTurn } from "./review.ts";
+import { namedSkills, REVIEW_TOOLS, TUTOR_TOOLS, TutorTools, type Turn } from "./tools.ts";
 
 export interface Step { id: string; name: string; detail: string; state: "running" | "done" | "failed" }
 interface Live {
@@ -54,8 +55,8 @@ const FRESH_AFTER = 40;
 /** After a break this long, coming back starts a new session. */
 const BREAK = 6 * 3600_000;
 
-/** Lessons are the first chat of a topic. A talk goes where the learner wants. When they teach, the tutor plays someone who doesn't know it yet. */
-export const CHAT_KINDS = ["talk", "teach"] as const;
+/** Lessons are the first chat of a topic. A talk goes where the learner wants. When they teach, the tutor plays someone who doesn't know it yet. In the one about the plan they question it as a whole. */
+export const CHAT_KINDS = ["talk", "teach", "plan"] as const;
 export type ChatKind = (typeof CHAT_KINDS)[number];
 /** So many chats of a topic can be open at once. */
 const MOST_CHATS = 24;
@@ -102,11 +103,15 @@ export class Tutor {
   open(topicId: number, o: { kind?: ChatKind; title?: string; skill?: number }): number {
     const { db } = this.app, topic = db.get("SELECT * FROM topics WHERE id=?", topicId);
     if (!topic) throw new Refused("This topic doesn't exist.");
-    if (planOpen(topic) || !skillsOf(db, topicId).length) throw new Refused("Begin with the lessons. Other chats open once there is something to talk about.");
+    if (o.kind === "plan") {
+      if (topic.plan_state === "none" || !stagesOf(db, topicId).length) throw new Refused("There is no plan to go over yet.");
+      const going = chatsOf(db, topicId).find((c) => c.kind === "plan" && c.state === "open");
+      if (going) return going.id;
+    } else if (planOpen(topic) || !skillsOf(db, topicId).length) throw new Refused("Begin with the lessons. Other chats open once there is something to talk about.");
     if (chatsOf(db, topicId).filter((c) => c.state === "open").length >= MOST_CHATS) throw new Refused("That is a lot of open chats. Close one first.");
     const skill = o.skill ? skillsOf(db, topicId).find((s) => s.id === o.skill) : undefined;
     if (o.skill && !skill) throw new Refused("This skill isn't in the plan any more.");
-    const title = (o.title ?? "").trim() || (o.kind === "teach" && skill ? `Teaching: ${skill.title}` : "");
+    const title = (o.title ?? "").trim() || (o.kind === "teach" && skill ? `Teaching: ${skill.title}` : o.kind === "plan" ? "Questions about the plan" : "");
     const id = db.insert("chats", { topic_id: topicId, kind: o.kind ?? "talk", title: title.slice(0, 120), focus_skill: skill?.id ?? topic.focus_skill, created_at: now(), touched_at: now() });
     this.#begin(topicId, "learn", undefined, id);
     this.app.topicChanged(topicId);
@@ -131,11 +136,12 @@ export class Tutor {
     if (!topic) throw new Refused("This topic doesn't exist.");
     if (this.#at(topicId, chat)?.busy) throw new Refused("The tutor is still answering.");
 
-    if (planOpen(topic)) throw new Refused("The learning plan comes first. Look it over, and start when it fits.");
-    const room = chat ? db.get("SELECT * FROM chats WHERE id=? AND topic_id=?", chat, topicId) : undefined;
+    const room = chat ? db.get("SELECT * FROM chats WHERE id=? AND topic_id=?", chat, topicId) : undefined, review = room?.kind === "plan";
+    if (planOpen(topic) && !review) throw new Refused("The learning plan comes first. Look it over, and start when it fits.");
     if (chat && !room) throw new Refused("This chat doesn't exist any more.");
     if (chat && openSession(db, topicId)?.mode === "assessment") throw new Refused("Finish the assessment first. Nothing else is open until then.");
     if (chat && ["start", "skip_diagnostic", "finish"].includes(a.type)) throw new Refused("That belongs to the lessons.");
+    if (review && !["answer", "go"].includes(a.type)) throw new Refused("This chat is only about the plan. Do that in the lessons or in another chat.");
 
     const session = this.#session(topic, a, chat);
     if (a.type === "finish" && !db.get("SELECT 1 FROM messages WHERE session_id=? AND kind='answer'", session.id)) {
@@ -156,7 +162,8 @@ export class Tutor {
         case "answer": {
           const text = a.text.trim(), images = a.images ?? [], files = (a.files ?? []).filter((f) => db.get("SELECT 1 FROM sources WHERE id=? AND topic_id=?", f, topicId)).slice(0, 12);
           if (!text && !images.length && !files.length) throw new Refused("Write something first.");
-          pending.messageId = say("answer", text, { images, ...(files.length ? { files: files.map((id) => ({ id, title: db.get("SELECT title FROM sources WHERE id=?", id)!.title })) } : {}), confidence: a.confidence, questionId: q?.id });
+          // What is said about the plan is no answer that counts anywhere.
+          pending.messageId = say(review ? "ask" : "answer", text, { images, ...(files.length ? { files: files.map((id) => ({ id, title: db.get("SELECT title FROM sources WHERE id=?", id)!.title })) } : {}), confidence: a.confidence, questionId: q?.id });
           if (q) {
             db.update("questions", q.id, { state: "answered", answer_id: pending.messageId, confidence: a.confidence ?? null });
             pending.questionId = q.id;
@@ -351,9 +358,12 @@ export class Tutor {
     }
   }
 
+  /** Is this the chat in which the plan is talked over? */
+  #reviews(chat: number | null) { return !!chat && this.app.db.get("SELECT kind FROM chats WHERE id=?", chat)?.kind === "plan"; }
   /** What this turn demands of a model. */
   async #need(topic: Row, session: Row, act: Row): Promise<Need> {
     const { db } = this.app, q = act.questionId ? db.get("SELECT * FROM questions WHERE id=?", act.questionId) : undefined, skill = (q ? JSON.parse(q.skills)[0] : null) ?? topic.focus_skill;
+    if (this.#reviews(session.chat_id)) return plannerNeed("review", { units: unitsOf(db, topic.id).length, demand: 2 });
     const said = act.messageId ? db.get("SELECT text, data FROM messages WHERE id=?", act.messageId) : undefined;
     const need = tutorNeed({
       mode: session.mode as Moment["mode"], act: act.type, demand: (db.get("SELECT u.demand FROM units u JOIN skills s ON s.unit_id=u.id WHERE s.id=?", skill)?.demand ?? 2) as Demand, mapped: skillsOf(db, topic.id).length > 0,
@@ -373,7 +383,7 @@ export class Tutor {
     this.app.topicChanged(topicId);
     this.app.emit({ type: "topics" });
 
-    const topic = topicIn(db, topicId, chat)!;
+    const topic = topicIn(db, topicId, chat)!, review = this.#reviews(chat);
     const wanted = this.choice(topic), images: string[] = act.messageId ? (JSON.parse(db.get("SELECT data FROM messages WHERE id=?", act.messageId)?.data ?? "{}").images ?? []) : [];
     let picked = roster.pick(wanted, { power: 3, care: 2, why: "" }), model = "", released = false, shownAt = 0, refused = 0;
     const turn: Turn = { topicId, sessionId, chat, questionId: null, done: false, cards: [], seen: live.seen, said: () => live.text, unsay: () => live.unsay(), told: act.type === "tell", warned: false };
@@ -422,12 +432,12 @@ export class Tutor {
       let opening = "";
       if (!live.agent?.alive || live.key !== key || live.sessionId !== sessionId || live.turns >= FRESH_AFTER) {
         live.agent?.close();
-        opening = brief(db, topic, session()) + "\n\n";
+        opening = (review ? reviewBrief(db, topicIn(db, topicId, chat)!, session()) : brief(db, topic, session())) + "\n\n";
         live.seen.clear();
         live.agent = await this.app.agent({
-          choice, access: "tutor", system: readFileSync(join(ROOT, "prompts", "tutor.md"), "utf8"),
+          choice, access: review ? "research" : "tutor", system: readFileSync(join(ROOT, "prompts", review ? "review.md" : "tutor.md"), "utf8"),
           grant: {
-            tools: TUTOR_TOOLS,
+            tools: review ? REVIEW_TOOLS : TUTOR_TOOLS,
             call: async (tool, args) => {
               const t = live.turn;
               if (!t) throw new Refused("No turn is running.");
@@ -506,9 +516,9 @@ export class Tutor {
         if (released) return;
         if (picked.choice.model !== live.picked?.choice.model || !live.agent?.alive) model = picked.choice.model;
         live.picked = picked;
-        run = roster.begin("tutor", topicId, picked);
+        run = roster.begin(review ? "planner" : "tutor", topicId, picked);
         from = Date.now();
-        const work = say(turnText(db, topicIn(db, topicId, chat)!, session(), act), images);
+        const work = say((review ? reviewTurn : turnText)(db, topicIn(db, topicId, chat)!, session(), act), images);
         live.settled = work.catch(() => {});
         r = await work;
         // In the lessons a turn without a question leaves the learner with nothing to do. In a chat of their own they lead.

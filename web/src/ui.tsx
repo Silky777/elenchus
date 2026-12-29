@@ -258,7 +258,7 @@ export function showIn(topicId: number, tab: "map" | "reader" | "library" | "not
 /** Beside a plan the pane is opened and closed apart from the one beside the chats. */
 export function paneKey(topicId: number) {
   const s = peek(), t = s.topics[keyOf(topicId, chatOf(s.route))];
-  return topicOf(s.route) === topicId && t && t.plan.state !== "none" && (!t.plan.ok || /\/plan\b/.test(s.route)) ? "pane.plan" : "pane.open";
+  return topicOf(s.route) === topicId && t && t.chatKind !== "plan" && t.plan.state !== "none" && (!t.plan.ok || /\/plan\b/.test(s.route)) ? "pane.plan" : "pane.open";
 }
 export function openSource(topicId: number, sourceId: number, anchor = "") {
   localStorage.setItem(`reader.${topicId}`, `${sourceId}#${anchor}`);

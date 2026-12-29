@@ -48,6 +48,13 @@ function MapTab({ t }: { t: TopicView }) {
   const [wanted, want] = useLocal(`map.${t.id}`, ""), [open, setOpen] = useState<number | null>(Number(wanted) || null), [editing, setEditing] = useState(false), box = useRef<HTMLDivElement>(null);
   useEffect(() => { if (!wanted) return; setOpen(Number(wanted)); requestAnimationFrame(() => box.current?.querySelector(`[data-skill="${wanted}"]`)?.scrollIntoView({ block: "center" })); want(""); }, [wanted]);
   if (editing) return <MapEditor t={t} onDone={() => setEditing(false)} />;
+  // Where the plan is talked over, all of it is at hand.
+  if (t.chatKind === "plan") return (
+    <div className="pad" ref={box}>{t.stages.map((s, i) => <div key={s.id} style={{ display: "grid", gap: 6 }}>
+      <div style={{ padding: "0 8px" }}><div className="small faint">Stage {i + 1} of {t.stages.length}</div><b>{s.title}</b>{s.outcome && <div className="small dim">{s.outcome}</div>}</div>
+      <div>{t.units.filter((u) => u.stageId === s.id).map((u) => <Fold key={u.id} u={u} t={t} covered={t.mode === "assessment" || (t.mode === "review" && t.covered)} open={open} setOpen={setOpen} />)}</div>
+    </div>)}</div>
+  );
   if (!t.skillList.length) return <div className="empty"><Icon name="map" size={26} /><p>The tutor draws a map of what there is to learn once it knows a little about you.</p><button className="btn sm" onClick={() => setEditing(true)}>Draw it myself</button></div>;
   const wrong = t.misconceptions.filter((m) => m.state === "open");
   // Of a long plan the pane shows the stage the learner is in.
